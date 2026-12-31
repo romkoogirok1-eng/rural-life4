@@ -1,0 +1,143 @@
+extends Reference
+# Матеріали, шейдери та завантаження моделей (.bin з gen/build_models.py)
+
+static func cache() -> Dictionary:
+	if not Engine.has_meta("rl_assets"):
+		Engine.set_meta("rl_assets", {"mat": {}, "model": {}})
+	return Engine.get_meta("rl_assets")
+
+static func tex(name):
+	return load("res://assets/tex/%s.png" % name)
+
+static func material(name) -> Material:
+	var c = cache().mat
+	if c.has(name):
+		return c[name]
+	var m
+	if name.begins_with("leaf_") or name.begins_with("card_"):
+		m = ShaderMaterial.new()
+		m.shader = load("res://shaders/foliage.shader")
+		var t = name if name.begins_with("leaf_") else name.substr(5)
+		m.set_shader_param("tex", tex(t))
+		if name.begins_with("card_"):
+			m.set_shader_param("sway", 0.12)
+	elif name == "terrain":
+		m = ShaderMaterial.new()
+		m.shader = load("res://shaders/terrain.shader")
+		for k in ["grass", "forest", "dirt", "gravel", "sand"]:
+			m.set_shader_param(k, tex(k))
+	elif name == "water":
+		m = ShaderMaterial.new()
+		m.shader = load("res://shaders/water.shader")
+		m.set_shader_param("waves", tex("water_n"))
+	elif name.begins_with("gnd_"):
+		# [текстура, колії, трава посередині, рваність, масштаб]
+		var d = {"gnd_asphalt": ["asphalt", 0.07, 0.0, 0.07, 0.25], "gnd_gravel": ["gravel", 0.2, 0.3, 0.3, 0.2],
+			"gnd_dirt": ["dirt", 0.34, 0.9, 0.42, 0.22], "gnd_shoulder": ["gravel", 0.0, 0.0, 0.5, 0.33],
+			"gnd_path": ["dirt", 0.0, 0.0, 0.35, 0.4], "gnd_soil": ["soil", 0.0, 0.0, 0.25, 0.2],
+			"gnd_stubble": ["stubble", 0.0, 0.0, 0.25, 0.2], "gnd_crop": ["grass", 0.0, 0.0, 0.3, 0.3]}[name]
+		m = ShaderMaterial.new()
+		m.shader = load("res://shaders/ground.shader")
+		m.set_shader_param("tex", tex(d[0]))
+		m.set_shader_param("edge", tex("forest"))
+		m.set_shader_param("verge", tex("grass"))
+		m.set_shader_param("rut", d[1])
+		m.set_shader_param("middle", d[2])
+		m.set_shader_param("ragged", d[3])
+		m.set_shader_param("scale", d[4])
+	else:
+		m = SpatialMaterial.new()
+		m.vertex_color_use_as_albedo = true
+		m.roughness = 0.9
+		var textured = ["plaster", "brick", "planks", "logs", "tiles", "metal", "thatch", "stone", "bark", "birch"]
+		if name in textured:
+			m.albedo_texture = tex(name)
+			m.normal_enabled = true
+			m.normal_texture = tex(name + "_n")
+			m.normal_scale = 0.9
+			if name == "metal":
+				m.metallic = 0.3
+				m.roughness = 0.45
+		elif name == "paint":
+			m.roughness = 0.42
+			m.metallic = 0.12
+		elif name == "chrome":
+			m.metallic = 0.75
+			m.roughness = 0.28
+		elif name == "glass":
+			m.flags_transparent = true
+			m.metallic = 0.6
+			m.roughness = 0.05
+		elif name == "lamp":
+			m.emission_enabled = true
+			m.emission = Color(0.9, 0.8, 0.5)
+			m.emission_energy = 0.4
+	c[name] = m
+	return m
+
+static func arrays_mesh(mesh: ArrayMesh, s: Dictionary, mat_name: String):
+	var a = []
+	a.resize(Mesh.ARRAY_MAX)
+	a[Mesh.ARRAY_VERTEX] = s.v
+	a[Mesh.ARRAY_NORMAL] = s.n
+	if s.has("t"):
+		a[Mesh.ARRAY_TANGENT] = s.t
+	a[Mesh.ARRAY_COLOR] = s.c
+	a[Mesh.ARRAY_TEX_UV] = s.u
+	if s.has("u2"):
+		a[Mesh.ARRAY_TEX_UV2] = s.u2
+	if s.has("i"):
+		a[Mesh.ARRAY_INDEX] = s.i
+	var flags = Mesh.ARRAY_COMPRESS_NORMAL | Mesh.ARRAY_COMPRESS_TANGENT | Mesh.ARRAY_COMPRESS_COLOR
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a, [], flags)
+	mesh.surface_set_material(mesh.get_surface_count() - 1, material(mat_name))
+
+static func read_bin(path):
+	var f = File.new()
+	if f.open(path, File.READ) != OK:
+		push_error("Немає файлу " + path)
+		return null
+	var v = bytes2var(f.get_buffer(f.get_len()))
+	f.close()
+	return v
+
+static func model(name) -> Dictionary:
+	var c = cache().model
+	if c.has(name):
+		return c[name]
+	var d = read_bin("res://assets/models/%s.bin" % name)
+	var parts = []
+	for p in d.parts:
+		var mesh = ArrayMesh.new()
+		for s in p.surf:
+			arrays_mesh(mesh, s, s.m)
+		parts.append({"name": p.name, "pos": Vector3(p.pos[0], p.pos[1], p.pos[2]), "mesh": mesh})
+	var lo = Vector3(d.lo[0], d.lo[1], d.lo[2])
+	var hi = Vector3(d.hi[0], d.hi[1], d.hi[2])
+	var r = {"parts": parts, "lo": lo, "hi": hi, "col": d.col}
+	c[name] = r
+	return r
+
+static func spawn(name, parent = null) -> Spatial:
+	var root = Spatial.new()
+	var d = model(name)
+	for p in d.parts:
+		if p.mesh.get_surface_count() == 0:
+			continue
+		var mi = MeshInstance.new()
+		mi.name = p.name
+		mi.mesh = p.mesh
+		mi.translation = p.pos
+		root.add_child(mi)
+	if parent:
+		parent.add_child(root)
+	return root
+
+static func add_colliders(body: CollisionObject, name: String):
+	for c in model(name).col:
+		var s = CollisionShape.new()
+		var b = BoxShape.new()
+		b.extents = Vector3(c[3], c[4], c[5]) * 0.5
+		s.shape = b
+		s.translation = Vector3(c[0], c[1], c[2])
+		body.add_child(s)
