@@ -28,7 +28,8 @@ jobs:
 
       - name: Download Godot 3.6.3
         run: |
-          BASE="https://github.com"
+          HOST="github.com"
+          BASE="https://${HOST}/godotengine/godot/releases/download/3.6.3-stable"
           wget -q "${BASE}/Godot_v3.6.3-stable_linux_headless.64.zip"
           wget -q "${BASE}/Godot_v3.6.3-stable_export_templates.tpz"
           unzip -q Godot_v3.6.3-stable_linux_headless.64.zip
