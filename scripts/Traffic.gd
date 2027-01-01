@@ -9,6 +9,9 @@ var nodes
 var edges = []
 var links = []         # для кожного вузла: [ребро, чи з початку]
 var locks = {}
+var ring_node = -1
+var ring_r = 17.0
+var ring_c = Vector2.ZERO
 var count = 14
 var rng = RandomNumberGenerator.new()
 var engine_stream
@@ -20,6 +23,10 @@ func _ready():
 	nodes = world.info.nodes
 	for i in nodes.size():
 		links.append([])
+	if world.info.has("ring"):
+		ring_node = int(world.info.ring.node)
+		ring_r = world.info.ring.r
+		ring_c = nodes[ring_node]
 	for e in world.info.edges:
 		var i = edges.size()
 		var length = [0.0]
@@ -48,15 +55,64 @@ func lane(ei: int, forward: bool) -> PoolVector3Array:
 		out.append(pts[i] + right * off)
 	return out
 
-func trimmed(path: PoolVector3Array, cut: float) -> PoolVector3Array:
+# смуга ребра без ділянок біля вузлів: там машина йде по кривій повороту
+func trimmed(ei: int, forward: bool) -> PoolVector3Array:
+	var path = lane(ei, forward)
+	var e = edges[ei]
+	var start_node = e.a if forward else e.b
+	var end_node = e.b if forward else e.a
+	var cut_start = ring_r + 16.0 if start_node == ring_node else 9.0
+	var cut_end = ring_r + 16.0 if end_node == ring_node else 9.0
 	var out = PoolVector3Array()
-	var first = path[0]
-	var last = path[path.size() - 1]
+	var s = nodes[start_node]
+	var f = nodes[end_node]
 	for p in path:
-		if p.distance_to(first) > cut and p.distance_to(last) > cut:
+		var q = Vector2(p.x, p.z)
+		if q.distance_to(s) > cut_start and q.distance_to(f) > cut_end:
 			out.append(p)
 	if out.empty():
 		out.append(path[path.size() / 2])
+	return out
+
+func cubic(out: Array, a: Vector3, b: Vector3, c: Vector3, d: Vector3, steps: int):
+	for i in range(1, steps + 1):
+		var t = float(i) / steps
+		var ab = a.linear_interpolate(b, t)
+		var bc = b.linear_interpolate(c, t)
+		var cd = c.linear_interpolate(d, t)
+		out.append(ab.linear_interpolate(bc, t).linear_interpolate(bc.linear_interpolate(cd, t), t))
+
+func ring_point(a: float, y: float) -> Vector3:
+	return Vector3(ring_c.x + cos(a) * ring_r, y, ring_c.y + sin(a) * ring_r)
+
+# напрямок руху по кільцю (проти годинникової стрілки при погляді згори)
+func ring_dir(a: float) -> Vector3:
+	return Vector3(sin(a), 0, -cos(a))
+
+func angle_of(p: Vector3) -> float:
+	return atan2(p.z - ring_c.y, p.x - ring_c.x)
+
+# в'їзд -> дуга по кільцю -> виїзд
+func ring_curve(p0: Vector3, d0: Vector3, p2: Vector3, d2: Vector3) -> Array:
+	var total = fposmod(angle_of(p0) - angle_of(p2), TAU)
+	if total < 0.4:
+		total += TAU
+	var off = min(0.5, total * 0.35)
+	var a0 = angle_of(p0) - off
+	var sweep = total - 2.0 * off
+	var y = (p0.y + p2.y) * 0.5
+	var out = []
+	var q = ring_point(a0, y)
+	var h = p0.distance_to(q) * 0.4
+	cubic(out, p0, p0 + d0 * h, q - ring_dir(a0) * h, q, 10)
+	var steps = int(ceil(sweep * ring_r / 2.0))
+	for i in range(1, steps + 1):
+		out.append(ring_point(a0 - sweep * i / steps, y))
+	var a1 = a0 - sweep
+	q = ring_point(a1, y)
+	h = p2.distance_to(q) * 0.4
+	cubic(out, q, q + ring_dir(a1) * h, p2 - d2 * h, p2, 10)
+	out.pop_back()    # p2 додасться разом зі смугою
 	return out
 
 func choose(node: int, from_edge: int) -> Array:
@@ -71,25 +127,42 @@ func choose(node: int, from_edge: int) -> Array:
 func extend(c):
 	var node = edges[c.edge].b if c.fwd else edges[c.edge].a
 	var nxt = choose(node, c.edge)
-	var path = trimmed(lane(nxt[0], nxt[1]), 9.0)
+	var path = trimmed(nxt[0], nxt[1])
 	var p0 = c.path[c.path.size() - 1]
 	var p2 = path[0]
-	var center = nodes[node]
-	var p1 = Vector3(center.x, (p0.y + p2.y) * 0.5, center.y)
-	# контрольна точка — перетин напрямків смуг, щоб поворот ішов своєю смугою
 	var d0 = p0 - c.path[max(c.path.size() - 2, 0)]
 	var d2 = path[min(1, path.size() - 1)] - p2
-	var hit = Geometry.line_intersects_line_2d(Vector2(p0.x, p0.z), Vector2(d0.x, d0.z), Vector2(p2.x, p2.z), Vector2(d2.x, d2.z))
-	if hit != null and hit.distance_to(center) < 8.0:
-		p1.x = hit.x
-		p1.z = hit.y
+	d0.y = 0
+	d2.y = 0
+	d0 = d0.normalized()
+	d2 = d2.normalized()
+	var curve = []
+	var ring = node == ring_node
+	if ring:
+		curve = ring_curve(p0, d0, p2, d2)
+	elif links[node].size() == 1:
+		# глухий кут: широкий плавний розворот
+		cubic(curve, p0, p0 + d0 * 12.0, p2 - d2 * 12.0, p2, 16)
+		curve.pop_back()
+	else:
+		var center = nodes[node]
+		var p1 = Vector3(center.x, (p0.y + p2.y) * 0.5, center.y)
+		# контрольна точка — перетин напрямків смуг, щоб поворот ішов своєю смугою
+		var hit = Geometry.line_intersects_line_2d(Vector2(p0.x, p0.z), Vector2(d0.x, d0.z), Vector2(p2.x, p2.z), Vector2(d2.x, d2.z))
+		if hit != null and hit.distance_to(center) < 8.0:
+			p1.x = hit.x
+			p1.z = hit.y
+		for i in range(1, 12):
+			var t = i / 12.0
+			curve.append(p0.linear_interpolate(p1, t).linear_interpolate(p1.linear_interpolate(p2, t), t))
 	var start_index = c.path.size()
-	for i in range(1, 8):
-		var t = i / 8.0
-		c.path.append(p0.linear_interpolate(p1, t).linear_interpolate(p1.linear_interpolate(p2, t), t))
+	for p in curve:
+		c.path.append(p)
 	for p in path:
 		c.path.append(p)
-	c.turns.append({"node": node, "from": start_index - 1, "to": start_index + 7})
+	var slow = 7.0 if ring or links[node].size() != 2 else 11.0
+	c.turns.append({"node": node, "from": start_index - 1, "to": start_index + curve.size(), "ring": ring, "slow": slow,
+		"entry": angle_of(curve[9]) if ring else 0.0, "go": false})
 	c.edge = nxt[0]
 	c.fwd = nxt[1]
 	c.limits.append([start_index, speed_of(nxt[0], c.truck)])
@@ -102,7 +175,7 @@ func spawn(focus: Vector3, near: float) -> bool:
 	for attempt in 12:
 		var ei = rng.randi() % edges.size()
 		var fwd = rng.randf() < 0.5
-		var path = Array(trimmed(lane(ei, fwd), 9.0))
+		var path = Array(trimmed(ei, fwd))
 		var i = rng.randi() % path.size()
 		var p = path[i]
 		var d = Vector2(p.x - focus.x, p.z - focus.z).length()
@@ -136,7 +209,7 @@ func spawn(focus: Vector3, near: float) -> bool:
 		node.add_child(snd)
 		snd.play(rng.randf() * 1.0)
 		var c = {"body": body, "node": node, "path": path, "i": i, "t": 0.0, "v": 0.0, "edge": ei, "fwd": fwd, "truck": truck, "wheels": wheels, "snd": snd,
-			"base": snd.pitch_scale, "limits": [[0, speed_of(ei, truck)]], "turns": [], "mood": rng.randf_range(0.82, 1.12), "len": 3.6 if truck else 2.4, "stuck": 0.0, "spin": 0.0}
+			"base": snd.pitch_scale, "limits": [[0, speed_of(ei, truck)]], "turns": [], "mood": rng.randf_range(0.82, 1.12), "len": 3.6 if truck else 2.4, "stuck": 0.0, "spin": 0.0, "inside": false, "waiting": false}
 		c.v = speed_of(ei, truck) * c.mood
 		cars.append(c)
 		place(c)
@@ -167,7 +240,13 @@ func clear_ahead(c, fwd: Vector3) -> float:
 	held_by_player = false
 	var p = c.node.translation
 	for o in cars:
-		if o == c:
+		if o == c or (c.inside and o.waiting):
+			continue
+		if c.inside and o.inside:
+			# на кільці відстань міряємо по дузі, а не по прямій
+			var arc = fposmod(angle_of(p) - angle_of(o.node.translation), TAU)
+			if arc < 2.4:
+				best = min(best, arc * ring_r - c.len - o.len)
 			continue
 		var rel = o.node.translation - p
 		var along = rel.dot(fwd)
@@ -193,6 +272,30 @@ func would_hit(c, fwd: Vector3, dist: float) -> bool:
 			return c.body.test_move(c.body.global_transform, fwd * (dist + 0.1))
 	return false
 
+# "дати дорогу": повертає дозволену швидкість перед в'їздом на кільце
+func ring_yield(c, turn) -> float:
+	var p = c.node.translation
+	var dist = Vector2(p.x, p.z).distance_to(ring_c)
+	var line = ring_r + 7.0
+	if turn.go or c.i >= turn.to - 10:
+		c.inside = dist < line
+		return 100.0
+	var busy = false
+	for o in cars:
+		if o != c and o.inside:
+			var diff = fposmod(angle_of(o.node.translation) - turn.entry, TAU)
+			if diff < 1.7 or diff > TAU - 0.35:
+				busy = true
+				break
+	if dist > line + 1.0:
+		return max(2.0, (dist - line) * 0.8) if busy else 100.0
+	if busy and c.stuck < 10.0:
+		c.waiting = true
+		return 0.0
+	turn.go = true
+	c.inside = true
+	return 100.0
+
 func update(delta: float, focus: Vector3):
 	for c in cars.duplicate():
 		if Vector2(c.node.translation.x - focus.x, c.node.translation.z - focus.z).length() > 380.0:
@@ -213,16 +316,20 @@ func update(delta: float, focus: Vector3):
 		while c.limits.size() > 1 and c.i >= c.limits[1][0]:
 			c.limits.pop_front()
 		var target = c.limits[0][1] * c.mood
-		# поворот: пригальмувати та зайняти перехрестя
+		# поворот: пригальмувати, пропустити тих, хто на кільці, або зайняти перехрестя
+		c.inside = false
+		c.waiting = false
 		if not c.turns.empty():
 			var turn = c.turns[0]
 			var to_turn = 0.0
 			if c.i < turn.from:
 				to_turn = c.node.translation.distance_to(c.path[turn.from])
 			if to_turn < 18.0:
-				target = min(target, 6.5)
+				target = min(target, turn.slow)
 				var node = turn.node
-				if links[node].size() > 2:
+				if turn.ring:
+					target = min(target, ring_yield(c, turn))
+				elif links[node].size() > 2:
 					if not locks.has(node) or not is_instance_valid(locks[node]):
 						locks[node] = c.node
 					if locks[node] != c.node and c.stuck < 8.0:

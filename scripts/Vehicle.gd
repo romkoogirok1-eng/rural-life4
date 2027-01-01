@@ -128,6 +128,7 @@ func drive(gas: float, brake: float, turn: float, delta: float):
 				blocked = true
 				break
 	var fwd = -transform.basis.z
+	var start_pos = translation
 	var nose = translation + fwd * (1.8 if speed >= 0 else -1.8)
 	if abs(speed) > 0.01 and not world.passable(nose.x, nose.z):
 		speed = 0.0
@@ -142,13 +143,22 @@ func drive(gas: float, brake: float, turn: float, delta: float):
 			speed = clamp(res.dot(fwd), -abs(speed), abs(speed))
 	update_rpm(gas, brake, delta)
 	snap()
+	animate_wheels((translation - start_pos).dot(fwd), delta, max_angle, wb)
+
+# обертання за реально пройденим шляхом і поворот керованої осі (геометрія Аккермана)
+func animate_wheels(moved: float, _delta: float, max_angle: float, wb: float):
+	var rear_steer = spec.get("rear_steer", false)
+	var angle = -steer * max_angle
 	for w in wheels:
-		w.spin = wrapf(w.spin - speed * delta / w.r, -PI, PI)
-		var b = Basis(Vector3.RIGHT, w.spin)
-		var st = -steer * max_angle if w.front else 0.0
-		if spec.get("rear_steer", false):
-			st = 0.0 if w.front else steer * max_angle
-		w.node.transform.basis = Basis(Vector3.UP, st) * b
+		# крок обмежено, щоб протектор на швидкості не "крутився назад" для ока
+		w.spin = wrapf(w.spin - clamp(moved / w.r, -0.16, 0.16), -PI, PI)
+		var st = 0.0
+		if w.front != rear_steer and abs(angle) > 0.001:
+			var radius = wb / tan(angle)
+			st = atan(wb / (radius + w.node.translation.x))
+			if rear_steer:
+				st = -st
+		w.node.transform.basis = Basis(Vector3.UP, st) * Basis(Vector3.RIGHT, w.spin)
 
 # тюки та інші легкі предмети техніка відсуває, а не впирається в них назавжди
 # повертає true, якщо впиралися тільки в предмети, які вдалося зрушити

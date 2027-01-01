@@ -13,22 +13,37 @@ def wheel(m, name, x, y, z, r, w, rim, tread=True, seg=28, lugs=18):
     m.push((x, y, z), (0, 0, 90))
     h = w/2
     ri = r*.60
-    m.lathe("rubber", [(ri, -h*.82), (r*.80, -h), (r*.94, -h*.86), (r*.955, -h*.5), (r*.955, h*.5), (r*.94, h*.86), (r*.80, h), (ri, h*.82)], TYRE, seg)
-    s = -1 if x < 0 else 1
-    s = -s   # локальна вісь Y після повороту на 90° дивиться в -X
-    for side in (-1, 1):
-        m.lathe("paint", [(ri, side*h*.82), (ri*.92, side*h*.86), (ri*.85, side*h*.55), (ri*.45, side*h*.35), (ri*.3, side*h*.62), (0, side*h*.66)], rim, seg)
-        for i in range(8):
-            a = i*np.pi/4
-            m.cyl("chrome", (np.cos(a)*ri*.56, side*h*.46, np.sin(a)*ri*.56), ri*.055, .05, (.75,.76,.78), 6)
-        m.cyl("paint", (0, side*h*.7, 0), ri*.16, h*.25, shade(rim, .6), 10, bevel=.01)
+    o = -1 if x > 0 else 1        # зовнішній бік (локальна вісь Y після повороту дивиться в -X)
+    def face(mat, prof, side, col, n):
+        # профіль іде від краю до центру; для другого боку віддзеркалюємо і міняємо порядок, щоб нормалі були назовні
+        p = [(a, b*h) for a, b in prof]
+        if side < 0: p = [(a, -b) for a, b in p[::-1]]
+        m.lathe(mat, p, col, n)
+    # шина з округлими боковинами
+    m.lathe("rubber", [(ri, -h*.82), (r*.80, -h), (r*.89, -h*.92), (r*.925, -h*.6), (r*.925, h*.6), (r*.89, h*.92), (r*.80, h), (ri, h*.82)], TYRE, seg)
+    # об'ємний диск: бортик, глибока чаша, маточина
+    face("paint", [(ri, .82), (ri*.95, .98), (ri*.86, .86), (ri*.78, .34), (ri*.52, .26), (ri*.36, .52), (0, .52)], o, rim, seg)
+    face("paint", [(ri, .82), (ri*.9, .86), (ri*.7, .5), (0, .5)], -o, shade(rim, .65), 14)
+    m.cyl("paint", (0, o*h*.62, 0), ri*.25, h*.26, shade(rim, .55), 12, bevel=.012)
+    m.cyl("chrome", (0, o*h*.84, 0), ri*.12, h*.22, (.62,.63,.66), 10, bevel=.012)
+    for i in range(8):            # болти маточини
+        a = i*np.pi/4
+        m.cyl("chrome", (np.cos(a)*ri*.34, o*h*.58, np.sin(a)*ri*.34), ri*.052, h*.16, (.78,.79,.8), 6)
+    for i in range(5):            # отвори в диску
+        a = i*2*np.pi/5 + .3
+        m.cyl("matte", (np.cos(a)*ri*.65, o*h*.33, np.sin(a)*ri*.65), ri*.11, h*.09, BLACK, 8)
+    # вентиль: несиметрична деталь, по якій видно обертання
+    m.box("chrome", (ri*.80, o*h*.72, 0), (ri*.07, h*.3, ri*.07), (.9,.9,.92))
     if tread:       # ґрунтозачепи "ялинкою"
         for i in range(lugs):
             for side in (-1, 1):
                 a = 360*(i + (0 if side < 0 else .5))/lugs
                 m.push((0, 0, 0), (0, a, 0))
-                m.box("rubber", (r*.955, side*h*.42, 0), (r*.085, h*.95, r*.10), TYRE, r*.018, (side*32, 0, 0))
+                m.box("rubber", (r*.943, side*h*.45, 0), (r*.114, h*.98, r*.105), (.12,.117,.112), r*.016, (side*34, 0, 0))
                 m.pop()
+    else:           # дорожня шина: поздовжні ребра
+        for side in (-.38, .38):
+            m.lathe("rubber", [(r*.92, h*(side-.17)), (r, h*(side-.13)), (r, h*(side+.13)), (r*.92, h*(side+.17))], (.115,.112,.11), seg)
     m.pop()
     m.part("body")
 

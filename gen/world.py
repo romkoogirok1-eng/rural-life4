@@ -61,7 +61,7 @@ EDGES = [
  ("se", "sbot", "dirt", [(280, 930), (20, 900)]), ("c2", "smid", "dirt", [(120, 200), (60, 330)]),
 ]
 WIDTH = {"asphalt": 7.2, "gravel": 5.6, "dirt": 4.2, "path": 2.2}
-YOFF = {"asphalt": .10, "gravel": .085, "dirt": .07, "path": .055}
+YOFF = {"asphalt": .12, "gravel": .085, "dirt": .07, "path": .055}
 
 roads = []   # {"pts","type","w","a","b"}
 def add_road(a, b, typ, mid, names=True):
@@ -71,6 +71,57 @@ def add_road(a, b, typ, mid, names=True):
     return pts
 for e in EDGES:
     add_road(*e)
+
+# ---------- кільцева розв'язка та плавні вузли ----------
+RING_NODE = "c1"; RING_R = 17.0; RING_W = 8.0
+RING_C = np.array(NODES[RING_NODE], float)
+RING_OUT = RING_R + RING_W/2
+
+def nearest_on(p, items):
+    """найближча точка на відрізках доріг items"""
+    best = (1e9, None, None)
+    for r in items:
+        a = r["pts"][:-1]; e = r["pts"][1:] - a
+        t = np.clip(((p - a)*e).sum(1) / ((e*e).sum(1) + 1e-9), 0, 1)
+        q = a + e*t[:, None]
+        d = np.linalg.norm(q - p, axis=1); i = int(np.argmin(d))
+        if d[i] < best[0]: best = (float(d[i]), q[i], r)
+    return best
+
+# у кожному вузлі "головна" пара доріг проходить плавною дугою замість зламу,
+# решта доріг вузла плавно підтягуються до неї
+def from_node(r, name): return r["pts"] if r["a"] == name else r["pts"][::-1]
+def set_from_node(r, name, P): r["pts"] = P if r["a"] == name else P[::-1]
+def arc_len(P): return np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+def point_at(P, L):
+    d = arc_len(P); return np.array([np.interp(L, d, P[:, 0]), np.interp(L, d, P[:, 1])])
+RANKS = {"dirt": 1, "gravel": 2, "asphalt": 3}
+for name in list(NODES):
+    if name == RING_NODE: continue
+    at = [r for r in roads if name in (r["a"], r["b"])]
+    if len(at) < 2: continue
+    node = np.array(NODES[name], float)
+    def score(pair):
+        u, v = [point_at(from_node(r, name), 20) - node for r in pair]
+        straight = -float(u @ v/(np.linalg.norm(u)*np.linalg.norm(v) + 1e-9))   # 1 = пряма
+        return (min(RANKS[r["type"]] for r in pair), straight)
+    main = max([(x, y) for i, x in enumerate(at) for y in at[i+1:]], key=score)
+    parts = []
+    for r in main:
+        P = from_node(r, name); d = arc_len(P); L = min(40.0, d[-1]*.4)
+        parts.append((r, P[d > L], point_at(P, L)))
+    PA, PB = parts[0][2], parts[1][2]
+    t = np.linspace(0, 1, 41)[:, None]
+    curve = (1-t)**2*PA + 2*t*(1-t)*node + t**2*PB
+    shift = curve[20] - node
+    for (r, rest, _), half in zip(parts, (curve[:21], curve[20:][::-1])):
+        set_from_node(r, name, np.vstack([half[::-1], rest]))
+    for r in at:
+        if r is main[0] or r is main[1]: continue
+        P = from_node(r, name)
+        k = np.clip(1 - arc_len(P)/45.0, 0, 1)
+        set_from_node(r, name, P + shift*(k*k*(3 - 2*k))[:, None])
+    NODES[name] = (float(curve[20][0]), float(curve[20][1]))
 
 # ---------- села ----------
 def along(pts, s):
@@ -118,6 +169,8 @@ FARMS = [  # (x, z, тип, підключення до вузла/точки)
  (470, -190, "grain", (640, -110)),
 ]
 for (x, z, t, tgt) in FARMS:
+    gap, q, _ = nearest_on(np.array(tgt, float), roads[:len(EDGES)])
+    tgt = (float(q[0]), float(q[1]))      # з'їзд починається точно на дорозі
     add_road(tgt, (x, z + 26), "dirt", [((tgt[0] + x)/2 + rg.uniform(-30, 30), (tgt[1] + z + 26)/2 + rg.uniform(-30, 30))], False)
 
 FORESTS = [  # (x, z, rx, rz, склад)
@@ -127,6 +180,18 @@ FORESTS = [  # (x, z, rx, rz, склад)
  (850, -880, 160, 120, "mixed"), (-480, -100, 90, 80, "oak"),
 ]
 
+# з'їзди: кінці вуличок і польових доріг притискаємо до сусідньої дороги
+SIDE_ENDS = []; DEAD_ENDS = []
+for i in range(len(EDGES), len(roads)):
+    r = roads[i]
+    for end in (0, -1):
+        p = r["pts"][end].copy()
+        gap, q, _ = nearest_on(p, [o for k, o in enumerate(roads) if k != i])
+        if gap < 16:
+            r["pts"][end] = q; SIDE_ENDS.append(q)
+        else:
+            DEAD_ENDS.append(p)
+
 # ---------- растр ----------
 def to_px(p): return ((p[0] + HALF) / MR, (p[1] + HALF) / MR)
 def line_mask(polys_w):
@@ -135,7 +200,10 @@ def line_mask(polys_w):
         q = [to_px(p) for p in pts]
         d.line(q, fill=255, width=max(1, int(w / MR)), joint="curve")
     return np.array(im) > 0
-road_mask = line_mask([(r["pts"], r["w"] + 3) for r in roads])
+ring_line = RING_C + RING_R*np.c_[np.cos(np.linspace(0, 2*np.pi, 73)), np.sin(np.linspace(0, 2*np.pi, 73))]
+road_mask = line_mask([(r["pts"], r["w"] + 3) for r in roads] + [(ring_line, RING_W + 3)])
+zz, xx = (np.mgrid[0:MN, 0:MN] + .5)*MR - HALF
+road_mask |= np.hypot(xx - RING_C[0], zz - RING_C[1]) < RING_OUT + 1
 river_mask = line_mask([(RIVER, RIVER_W), (STREAM, 7)])
 im = Image.new("L", (MN, MN), 0); d = ImageDraw.Draw(im)
 for (x, z, rx, rz) in LAKES:
@@ -601,45 +669,7 @@ def bridge_model(x, z):
     return BR[cz][cx]
 DECKS = []
 
-# перехрестя: головне покриття у кожному вузлі
 RANK = {"path": 0, "dirt": 1, "gravel": 2, "asphalt": 3}
-junction = {}   # вузол -> (тип, ширина, кількість доріг)
-for a, b, typ, _mid in EDGES:
-    for n in (a, b):
-        t, w, c = junction.get(n, (typ, WIDTH[typ], 0))
-        if RANK[typ] > RANK[t]: t, w = typ, WIDTH[typ]
-        junction[n] = (t, w, c + 1)
-
-def disc(x, z, r, mat, yoff, color=(1,1,1), fade=1.0, seg=20):
-    rad = np.array([0.0, .55, 1.0, 1.22])
-    ang = np.linspace(0, 2*np.pi, seg + 1)
-    X = x + np.outer(rad * r, np.cos(ang)); Z = z + np.outer(rad * r, np.sin(ang))
-    Y = np.where(on_bridge((x, z)), .28, height(X, Z)) + yoff
-    V = np.stack([X, Y, Z], 2).reshape(-1, 3)
-    A = np.repeat(np.clip((1.22 - rad) * 2.6 * fade, 0, 1), seg + 1)
-    C = np.c_[np.tile(color, (len(V), 1)), A]
-    U = np.c_[X.ravel() - x, Z.ravel() - z]
-    I = []
-    for i in range(len(rad) - 1):
-        for j in range(seg):
-            a = i*(seg+1) + j; b = a + 1; c_ = b + seg + 1; e = a + seg + 1
-            for tri in ((a, b, c_), (a, c_, e)):
-                p0, p1, p2 = V[list(tri)]
-                cr = (p1[0]-p0[0])*(p2[2]-p0[2]) - (p1[2]-p0[2])*(p2[0]-p0[0])
-                if abs(cr) > 1e-9:
-                    I += list(tri) if cr > 0 else [tri[0], tri[2], tri[1]]
-    buf(x, z, mat).add(V, C, U, np.zeros((len(V), 2)), I)
-
-for n, (t, w, c) in junction.items():
-    if c < 2: continue
-    x, z = NODES[n]
-    if t == "asphalt":
-        disc(x, z, w/2 + 1.1, "gnd_shoulder", .047, (.9,.86,.8))
-        disc(x, z, w/2, "gnd_asphalt", YOFF[t] - .002, fade=2.0)
-    else:
-        disc(x, z, w/2, "gnd_" + t, YOFF[t] - .002)
-
-# другорядні дороги (разом із вуличками) закінчуються біля краю асфальту
 from scipy.spatial import cKDTree
 def dense(pts, st=.25):
     out = []
@@ -648,48 +678,182 @@ def dense(pts, st=.25):
         out.append(p + (q - p) * (np.arange(n) / n)[:, None])
     out.append(pts[-1:])
     return np.concatenate(out)
-ASPH = cKDTree(np.concatenate([dense(o["pts"]) for o in roads if o["type"] == "asphalt"]))
 
-def pieces(pts, R):
+# ---------- де потрібні перехрестя: (центр, радіус латки) ----------
+JUNC = [(RING_C, RING_OUT + 18.0)]
+def add_junction(p, R):
+    p = np.array(p, float)
+    if all(np.linalg.norm(p - c) > max(12.0, r - R) for c, r in JUNC): JUNC.append((p, R))
+for name in NODES:
+    at = [r for r in roads[:len(EDGES)] if name in (r["a"], r["b"])]
+    if len(at) > 2 or (len(at) == 2 and at[0]["type"] != at[1]["type"]) : add_junction(NODES[name], 38.0)
+for q in SIDE_ENDS: add_junction(q, 30.0)
+for q in DEAD_ENDS: add_junction(q, 7.0)
+
+PR = .5                                     # растр твердого покриття: прибирає траву з доріг
+PN = int(SIZE / PR)
+pim = Image.new("L", (PN, PN), 0); pd = ImageDraw.Draw(pim)
+for r in roads:
+    pd.line([tuple((p + HALF)/PR) for p in dense(r["pts"], 1.0)], fill=255, width=int((r["w"] + (3.0 if r["type"] == "asphalt" else .8))/PR), joint="curve")
+PAVED = np.array(pim) > 0
+
+DS = [dense(r["pts"], .5) for r in roads]
+RES = .4
+
+def patch_mask(c, ext, sel, extra, fillet, ring):
+    """растр доріг біля вузла із заокругленими внутрішніми кутами"""
+    n = int(2*ext/RES) + 1
+    im = Image.new("L", (n, n), 0); d = ImageDraw.Draw(im)
+    px = lambda p: tuple((p - c + ext)/RES)
+    def dot(p, rad, fill=255):
+        x, y = px(p); k = rad/RES; d.ellipse([x-k, y-k, x+k, y+k], fill=fill)
+    for i in sel:
+        w = roads[i]["w"] + extra
+        P = DS[i]
+        near = np.linalg.norm(P - c, axis=1) < ext + 6
+        if ring: near &= np.linalg.norm(P - RING_C, axis=1) > RING_R
+        idx = np.nonzero(near)[0]
+        if len(idx) < 2: continue
+        for g in np.split(idx, np.nonzero(np.diff(idx) > 1)[0] + 1):
+            if len(g) > 1: d.line([px(p) for p in P[g]], fill=255, width=int(round(w/RES)), joint="curve")
+        for end in (P[0], P[-1]):
+            if np.linalg.norm(end - c) < ext and not (ring and np.linalg.norm(end - RING_C) < RING_R): dot(end, w/2)
+    if ring:
+        dot(RING_C, RING_OUT + extra/2); dot(RING_C, RING_R - RING_W/2 - extra/2, 0)
+    m = np.array(im) > 0
+    dil = distance_transform_edt(~m)*RES <= fillet
+    closed = (distance_transform_edt(dil)*RES > fillet) | m
+    if ring:
+        yy, xx = np.mgrid[0:n, 0:n]*RES - ext
+        closed &= np.hypot(xx, yy) > RING_R - RING_W/2 - extra/2
+    return (distance_transform_edt(closed) - distance_transform_edt(~closed))*RES
+
+def patch_mesh(c, R, ext, sd, mat, yoff, grow, color):
+    step = .8
+    g = np.arange(-R, R + step, step)
+    X, Z = np.meshgrid(c[0] + g, c[1] + g)
+    D = map_coordinates(sd, [(Z - c[1] + ext)/RES, (X - c[0] + ext)/RES], order=1)
+    A = np.clip(.5 + (D + grow), 0, 1)
+    A *= np.clip((R - np.hypot(X - c[0], Z - c[1]))/.8 + 1, 0, 1)
+    Y = height(X, Z) + yoff
+    cells = {}
+    for j in range(len(g) - 1):
+        for i in range(len(g) - 1):
+            if max(A[j, i], A[j, i+1], A[j+1, i], A[j+1, i+1]) > .05:
+                cells.setdefault(cidx(X[j, i], Z[j, i]), []).append((j, i))
+    for key, lst in cells.items():
+        ids = {}; V = []; C = []; U = []; I = []
+        def vid(j, i):
+            if (j, i) not in ids:
+                ids[(j, i)] = len(V)
+                V.append((X[j, i], Y[j, i], Z[j, i])); C.append(color + (A[j, i],)); U.append((1.0, 0.0))
+            return ids[(j, i)]
+        for j, i in lst:
+            a, b, c_, d_ = vid(j, i), vid(j, i+1), vid(j+1, i+1), vid(j+1, i)
+            I += [a, b, c_, a, c_, d_]
+        BUF[key[1]][key[0]].setdefault(mat, Buf()).add(np.array(V), np.array(C), np.array(U), np.zeros((len(V), 2)), I)
+
+def contour_line(c, R, ext, sd, level, yoff):
+    """біла крайова лінія вздовж заокругленого краю асфальту (marching squares)"""
+    st = 3
+    S = gaussian_filter(sd, 2.0)[::st, ::st] - level
+    n = len(S); cell = RES*st
+    for j in range(n - 1):
+        for i in range(n - 1):
+            q = (S[j, i], S[j, i+1], S[j+1, i+1], S[j+1, i])
+            if min(q) > 0 or max(q) <= 0: continue
+            P = ((i, j), (i+1, j), (i+1, j+1), (i, j+1))
+            cut = []
+            for k in range(4):
+                a, b = q[k], q[(k+1) % 4]
+                if (a > 0) != (b > 0):
+                    t = a/(a - b)
+                    cut.append(c - ext + (np.array(P[k]) + (np.array(P[(k+1) % 4]) - P[k])*t)*cell)
+            for k in range(0, len(cut) - 1, 2):
+                seg = np.array(cut[k:k+2])
+                if np.linalg.norm(seg[0] - c) > R - .4 or np.linalg.norm(seg[1] - seg[0]) < .05: continue
+                u = (seg[1] - seg[0])/np.linalg.norm(seg[1] - seg[0])
+                mark(np.array([seg[0] - u*.04, seg[1] + u*.04]), yoff)
+
+def mark(pts2, yoff, width=.16):
+    ribbon(pts2, width, "matte", yoff, (.86,.86,.82), xs=(-1.0, 1.0))
+
+for c, R in JUNC:
+    ring = np.allclose(c, RING_C)
+    ext = R + 14.0
+    sel = [i for i in range(len(roads)) if np.linalg.norm(DS[i] - c, axis=1).min() < R]
+    if not sel: continue
+    asph = [i for i in sel if roads[i]["type"] == "asphalt"]
+    minor = [i for i in sel if roads[i]["type"] != "asphalt"]
+    # "дзвони" з'їздів: ґрунтовий знизу, гравійний поверх нього
+    sd = None
+    if any(roads[i]["type"] == "dirt" for i in minor):
+        sd = patch_mask(c, ext, sel, 0, 8.0, ring)
+        patch_mesh(c, R, ext, sd, "gnd_dirt", .09, .1, (1.0, 1.0, 1.0))
+    if any(roads[i]["type"] == "gravel" for i in minor):
+        hard = [i for i in sel if roads[i]["type"] != "dirt"]
+        g = patch_mask(c, ext, hard, 0, 8.0, ring)
+        patch_mesh(c, R, ext, g, "gnd_gravel", .097, .1, (1.0, 1.0, 1.0))
+        if sd is None: sd = g
+    if asph:
+        sh = patch_mask(c, ext, asph, 2.2, 8.0, ring)
+        patch_mesh(c, R, ext, sh, "gnd_shoulder", .045, .1, (.9, .86, .8))
+        sd = patch_mask(c, ext, asph, 0, 9.0, ring)
+        patch_mesh(c, R, ext, sd, "gnd_asphalt", .134, .4, (1.0, 1.0, 1.0))
+        contour_line(c, R, ext, sd, .45, .15)
+    else:
+        sh = sd
+    # усе тверде покриття латки — без трави
+    n = len(sh); off = ((c - ext + HALF)/PR).astype(int)
+    big = np.array(Image.fromarray(((sh > -1.0)*255).astype(np.uint8)).resize((int(n*RES/PR), int(n*RES/PR)))) > 127
+    big &= np.hypot(*(np.mgrid[0:len(big), 0:len(big)]*PR - ext)) < R
+    x0, y0 = max(off[0], 0), max(off[1], 0); x1, y1 = min(off[0] + len(big), PN), min(off[1] + len(big), PN)
+    PAVED[y0:y1, x0:x1] |= big[y0-off[1]:y1-off[1], x0-off[0]:x1-off[0]]
+
+def pieces(pts):
+    """частини дороги поза латками перехресть (з невеликим перекриттям)"""
     d = dense(pts, .5)
-    outside = ASPH.query(d)[0] > R
-    runs = []; i = 0
-    while i < len(d):
-        if not outside[i]: i += 1; continue
-        j = i
-        while j < len(d) and outside[j]: j += 1
-        seg = d[i:j]
-        if len(seg) > 2:
-            keep = np.r_[np.arange(0, len(seg) - 1, 4), len(seg) - 1]
-            runs.append(seg[keep])
-        i = j
+    outside = np.ones(len(d), bool)
+    for c, R in JUNC: outside &= np.linalg.norm(d - c, axis=1) > R - 1.5
+    idx = np.nonzero(outside)[0]
+    runs = []
+    if len(idx) < 3: return runs
+    for g in np.split(idx, np.nonzero(np.diff(idx) > 1)[0] + 1):
+        if len(g) > 2:
+            keep = np.r_[np.arange(0, len(g) - 1, 4), len(g) - 1]
+            runs.append(d[g][keep])
     return runs
 
-marks = {}
+ASPH = [(k, cKDTree(DS[k])) for k, o in enumerate(roads) if o["type"] == "asphalt"]
+def near_ring(p, extra): return np.linalg.norm(p - RING_C) < RING_OUT + extra
+
 for ri, r in enumerate(roads):
     pts = r["pts"]; typ = r["type"]; w = r["w"]
     br = np.array([on_bridge(p) for p in pts])
-    off = YOFF[typ] + (ri % 9)*.0025
-    if typ == "asphalt":
-        ribbon(pts, w + 2.2, "gnd_shoulder", .05 + (ri % 9)*.0015, (.9,.86,.8), bridge=br)
-        ribbon(pts, w, "gnd_asphalt", off, bridge=br, xs=(-1.2, -1.0, -.55, -.2, .2, .55, 1.0, 1.2), fade=2.0)
-    else:
-        for part in pieces(pts, WIDTH["asphalt"]/2 - .3):
-            ribbon(part, w, "gnd_" + typ, off, bridge=np.array([on_bridge(p) for p in part]))
+    off = YOFF[typ] + ((ri % 9)*.0015 if typ == "asphalt" else (ri % 5)*.002)
+    for part in pieces(pts):
+        pb = np.array([on_bridge(p) for p in part])
+        if typ == "asphalt":
+            ribbon(part, w + 2.2, "gnd_shoulder", .05 + (ri % 9)*.0015, (.9,.86,.8), bridge=pb)
+            ribbon(part, w, "gnd_asphalt", off, bridge=pb, xs=(-1.2, -1.0, -.55, -.2, .2, .55, 1.0, 1.2), fade=2.0)
+        else:
+            ribbon(part, w, "gnd_" + typ, off, bridge=pb)
     # розмітка
     if typ == "asphalt":
         d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
-        others = np.concatenate([o["pts"] for k, o in enumerate(roads) if k != ri])
         for lat, dash in ((0.0, True), (-.86, False), (.86, False)):
             s = 1.0
-            while s < d[-1] - 4:
-                step = 3.0 if dash else 4.0
+            while s < d[-1] - .5:
+                step = 3.0 if dash else 2.0
+                step = min(step, d[-1] - s)
                 p0, u0 = along(pts, s); p1, u1 = along(pts, s + step)
                 s += 6.0 if dash else step
-                if np.min(np.linalg.norm(others - (p0 + p1)/2, axis=1)) < (5.0 if dash else 6.5): continue
+                mid = (p0 + p1)/2
+                if near_ring(mid, 11.0 if dash else 0.0): continue
+                inside = any(np.linalg.norm(mid - c) < R - .6 for c, R in JUNC)
+                if inside and (not dash or any(k != ri and t.query(mid)[0] < 5.0 for k, t in ASPH if np.linalg.norm(DS[k][[0, -1]] - mid, axis=1).min() > 14)): continue
                 pts2 = np.array([p0 + np.array([-u0[1], u0[0]])*lat*w/2, p1 + np.array([-u1[1], u1[0]])*lat*w/2])
-                b2 = np.array([on_bridge(p0), on_bridge(p1)])
-                ribbon(pts2, .16, "matte", off + .014, (.86,.86,.82), xs=(-1.0, 1.0), bridge=b2)
+                ribbon(pts2, .16, "matte", .15 if inside else off + .014, (.86,.86,.82), xs=(-1.0, 1.0), bridge=np.array([on_bridge(p0), on_bridge(p1)]))
     # мости
     if br.any():
         idx = np.nonzero(br)[0]
@@ -719,6 +883,41 @@ for ri, r in enumerate(roads):
                         m.box("stone", (e[0], .36, e[1]), (.4, .22, L + .1), (.7,.68,.64), .03, (0, yaw, 0))
                 if i % 4 == 2:
                     m.box("stone", (c[0], -1.4, c[1]), (w + .6, 2.6, .9), (.72,.7,.66), .12, (0, yaw, 0))
+
+# ---------- кільце: острів, бордюр, розмітка, знаки ----------
+def polar(a, rad): return RING_C + rad*np.array([math.cos(a), math.sin(a)])
+curb_r = RING_R - RING_W/2 - .15
+for k in range(48):
+    p, q = polar(k*math.tau/48, curb_r), polar((k+1)*math.tau/48, curb_r)
+    u = q - p; L = np.linalg.norm(u); mid = (p + q)/2
+    bridge_model(*mid).box("stone", (mid[0], float(height(*mid)) + .12, mid[1]), (.34, .34, L + .03), (.92,.9,.86) if k % 2 else (.5,.5,.52), .05, (0, math.degrees(math.atan2(u[0], u[1])), 0))
+for i in range(260):
+    p = polar(rg.uniform(0, math.tau), math.sqrt(rg.uniform(0, 1))*(curb_r - .9))
+    kind = "bush_green" if i % 13 == 0 else ("card_flowers" if i % 2 else "card_grass")
+    place(kind, float(p[0]), float(p[1]), rg.uniform(0, 6.28), rg.uniform(.55, .9))
+place("lamp", float(RING_C[0]), float(RING_C[1]), 0)
+for r in roads[:len(EDGES)]:
+    if RING_NODE not in (r["a"], r["b"]) or r["type"] != "asphalt": continue
+    P = r["pts"] if r["a"] == RING_NODE else r["pts"][::-1]
+    def arm(dist):
+        s = 0.0
+        d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+        p, u = along(P, float(np.interp(dist, np.linalg.norm(P - RING_C, axis=1)[:40], d[:40])))
+        return p, u, np.array([-u[1], u[0]])
+    p, u, n = arm(RING_OUT + .6)
+    a = math.atan2(p[1] - RING_C[1], p[0] - RING_C[0])
+    for k in range(4):          # переривчаста лінія "дати дорогу" на в'їзді
+        a0 = a - (k*1.05 + .25)/RING_OUT
+        mark(np.array([polar(a0, RING_OUT - .15), polar(a0 - .6/RING_OUT, RING_OUT - .15)]), .156, .3)
+    far, fu, fn = arm(RING_OUT + 10)
+    for side in (-1, 1):        # напрямний острівець
+        mark(np.array([far, p + n*side*1.1]), .156)
+    for t in (.4, .65, .9):
+        mark(np.array([far*(1-t) + (p + n*1.1)*t, far*(1-t) + (p - n*1.1)*t]), .156)
+    sp, su, sn = arm(RING_OUT + 24)
+    q = sp - sn*(r["w"]/2 + 1.8)       # праворуч для тих, хто під'їжджає
+    place("sign_warn", float(q[0]), float(q[1]), math.atan2(su[0], su[1]))
+
 for p in PATHS:
     ribbon(catmull(p, 2.0), 1.4, "gnd_path", YOFF["path"], (1.05,1.02,.98), xs=(-1.3, -.9, 0, .9, 1.3))
 
@@ -836,6 +1035,25 @@ for li, (x, z, rx, rz) in enumerate(LAKES):
             tri(a, a + n, b + n); tri(a, b + n, b)
     buf(x, z, "water").add(np.array(V), np.array(C, float), np.zeros((len(V), 2)), np.zeros((len(V), 2)), I)
 
+# ---------- нічого не росте і не стоїть на дорозі ----------
+removed = 0
+LOOSE = ("card_", "crop_", "bush_", "tree_", "rock_", "hay_", "pole", "lamp", "sign_", "fence_", "bench", "barrel")
+for cz in range(NCH):
+    for cx in range(NCH):
+        for name, v in INST[cz][cx].items():
+            if not name.startswith(LOOSE): continue
+            a = np.array(v).reshape(-1, 5)
+            pad = .6 if name.startswith(("card_", "crop_", "bush_")) else 0.0
+            bad = np.zeros(len(a), bool)
+            for dx, dz in ((0, 0), (pad, 0), (-pad, 0), (0, pad), (0, -pad)):
+                ix = np.clip(((a[:, 0] + dx + HALF)/PR).astype(int), 0, PN-1)
+                iz = np.clip(((a[:, 2] + dz + HALF)/PR).astype(int), 0, PN-1)
+                bad |= PAVED[iz, ix]
+            bad &= np.hypot(a[:, 0] - RING_C[0], a[:, 2] - RING_C[1]) > RING_R - RING_W/2 - .5
+            removed += int(bad.sum())
+            INST[cz][cx][name] = a[~bad].ravel().tolist()
+print("прибрано з доріг:", removed)
+
 # ---------- запис ----------
 total = 0
 LOW = []
@@ -858,6 +1076,7 @@ for f in FIELDS: sd.polygon([g4(p) for p in f["poly"]], fill=4)
 for code, typ in ((3, "dirt"), (2, "gravel"), (1, "asphalt")):
     for r in roads:
         if r["type"] == typ: sd.line([g4(p) for p in r["pts"]], fill=code, width=2, joint="curve")
+sd.line([g4(p) for p in ring_line], fill=1, width=3, joint="curve")
 info = {
     "half": HALF, "chunk": CH, "n": NCH, "grid": NG, "step": STEP, "water_y": WATER_Y,
     "heights": Floats(H), "surf": Bytes(np.array(SG)), "river": V2(RIVER), "river_w": RIVER_W, "stream": V2(STREAM),
@@ -871,12 +1090,13 @@ info["nodes"] = V2([NODES[n] for n in names])
 edges = []
 for r in roads[:len(EDGES)]:
     if r["type"] == "dirt": continue
-    pts = r["pts"][::3]
+    pts = r["pts"][::2]
     if np.linalg.norm(pts[-1] - r["pts"][-1]) > .1: pts = np.vstack([pts, r["pts"][-1]])
     y = height(pts[:, 0], pts[:, 1]) + YOFF[r["type"]]
     y = np.where([on_bridge(p) for p in pts], .38, y)
     edges.append({"a": names.index(r["a"]), "b": names.index(r["b"]), "type": r["type"], "p": V3(np.c_[pts[:, 0], y, pts[:, 1]])})
 info["edges"] = edges
+info["ring"] = {"node": names.index(RING_NODE), "r": RING_R}
 gdbin.save(f"{OUT}/world.bin", info)
 
 # ---------- карта ----------
@@ -901,6 +1121,7 @@ for (x, z, rx, rz) in LAKES:
 for r in roads:
     col = {"asphalt": (58, 60, 66), "gravel": (196, 188, 170), "dirt": (164, 128, 88)}[r["type"]]
     d.line([mp(p) for p in r["pts"]], fill=col, width={"asphalt": 4, "gravel": 3, "dirt": 2}[r["type"]], joint="curve")
+d.line([mp(p) for p in ring_line], fill=(58, 60, 66), width=5, joint="curve")
 for x, z, s in BUILDINGS:
     a, b = mp((x, z)); k = max(1.6, s*.24)
     d.rectangle([a-k, b-k, a+k, b+k], fill=(178, 66, 48), outline=(60, 30, 24))
