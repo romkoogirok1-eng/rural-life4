@@ -63,12 +63,12 @@ jobs:
           export_filter="all_resources"
           include_filter=""
           exclude_filter=""
-          export_path="build/RuralLife.exe"
+          export_path="build/win/RuralLife.exe"
           script_export_mode=1
 
           [preset.0.options]
           binary_format/64_bits=false
-          binary_format/embed_pck=true
+          binary_format/embed_pck=false
 
           [preset.1]
           name="Android"
@@ -87,15 +87,15 @@ jobs:
           architectures/armeabi-v7a=true
           architectures/arm64-v8a=true
           EOF
-          mkdir -p build
-          ./godot --no-window --export "Windows Desktop" build/RuralLife.exe
+          mkdir -p build/win
+          ./godot --no-window --export "Windows Desktop" build/win/RuralLife.exe
           ./godot --no-window --export-debug "Android" build/RuralLife.apk
 
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:
           name: RuralLife-Windows
-          path: build/RuralLife.exe
+          path: build/win/
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
