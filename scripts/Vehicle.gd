@@ -14,6 +14,10 @@ var visual = Spatial.new()
 var wheels = []
 var implement = null
 var hitch_local = Vector3(0, 0, 2.0)
+var boxes = []           # CollisionShape корпусу (у комбайна ще й жатки)
+var half_width = 1.2     # половина ширини корпусу
+var front = -2.0         # межі корпусу по осі Z (перед — від'ємний)
+var rear = 2.0
 
 func setup(item_id, item_spec, w):
 	id = item_id
@@ -21,7 +25,8 @@ func setup(item_id, item_spec, w):
 	world = w
 
 func _ready():
-	collision_layer = 1
+	collision_layer = 1 | 2     # 2 — "перешкода для автомобілів"
+	collision_mask = 1 | 4      # 4 — автомобілі
 	add_child(visual)
 	var model = A.spawn(id, visual)
 	var m = A.model(id)
@@ -31,13 +36,54 @@ func _ready():
 			wheels.append({"node": n, "r": max(r, 0.3), "front": n.name.begins_with("wheel_f"), "spin": 0.0})
 			hitch_local.z = max(hitch_local.z, n.translation.z + r + 0.3)
 	var size = m.hi - m.lo
+	# коробка корпусу з даних моделі
+	var center = Vector3(0, 1.35, (m.lo.z + m.hi.z) * 0.5)
+	var full = Vector3(min(size.x, 3.0) * 0.9, 1.8, size.z * 0.9)
+	if not m.col.empty():
+		var b = m.col[0]
+		center = Vector3(b[0], b[1], b[2])
+		full = Vector3(b[3], b[4], b[5])
+	add_box(center, full)
+	half_width = full.x * 0.5
+	front = center.z - full.z * 0.5
+	rear = center.z + full.z * 0.5
+	# широка жатка комбайна попереду корпусу
+	if size.x > full.x + 0.8 and m.lo.z < front - 0.3:
+		add_box(Vector3(0, 0.9, (m.lo.z + front) * 0.5), Vector3(size.x, 1.0, front - m.lo.z))
+	snap()
+
+func add_box(center: Vector3, full: Vector3):
 	var box = BoxShape.new()
-	box.extents = Vector3(min(size.x, 3.0) * 0.45, 0.9, size.z * 0.45)
+	box.extents = full * 0.5
 	var c = CollisionShape.new()
 	c.shape = box
-	c.translation = Vector3(0, 1.35, (m.lo.z + m.hi.z) * 0.5)
+	c.translation = center
 	add_child(c)
-	snap()
+	boxes.append(c)
+
+# горизонтальна відстань від точки до корпусу
+func distance_to_body(p: Vector3) -> float:
+	var local = to_local(p)
+	var dx = max(abs(local.x) - half_width, 0.0)
+	var dz = max(max(front - local.z, local.z - rear), 0.0)
+	return Vector2(dx, dz).length()
+
+# з ким зараз перетинається корпус
+func touching() -> Array:
+	var out = []
+	var space = get_world().direct_space_state
+	var skip = [get_rid()]
+	if implement:
+		skip.append(implement.get_rid())
+	for c in boxes:
+		var q = PhysicsShapeQueryParameters.new()
+		q.set_shape(c.shape)
+		q.transform = global_transform * c.transform
+		q.exclude = skip
+		q.collision_mask = collision_mask
+		for hit in space.intersect_shape(q, 32):
+			out.append("%d:%d" % [hit.collider_id, hit.shape])
+	return out
 
 func start_engine():
 	engine_on = true
@@ -71,8 +117,16 @@ func drive(gas: float, brake: float, turn: float, delta: float):
 	if spec.get("rear_steer", false):
 		yaw_rate *= 1.0
 	var old_yaw = rotation.y
-	rotation.y += yaw_rate * delta
 	blocked = false
+	if abs(yaw_rate) > 0.001:
+		var before = touching()
+		rotation.y += yaw_rate * delta
+		# поворот не повинен заганяти корпус у стіну, дерево чи іншу машину
+		for key in touching():
+			if not key in before:
+				rotation.y = old_yaw
+				blocked = true
+				break
 	var fwd = -transform.basis.z
 	var nose = translation + fwd * (1.8 if speed >= 0 else -1.8)
 	if abs(speed) > 0.01 and not world.passable(nose.x, nose.z):
@@ -81,7 +135,10 @@ func drive(gas: float, brake: float, turn: float, delta: float):
 		rotation.y = old_yaw
 	if abs(speed) > 0.01:
 		var res = move_and_slide(fwd * speed, Vector3.UP)
-		if get_slide_count() > 0:
+		var only_light = push_objects(delta)
+		if only_light:
+			speed *= 0.97     # штовхаємо тюк: трохи гальмуємо, але не зупиняємось
+		elif get_slide_count() > 0:
 			speed = clamp(res.dot(fwd), -abs(speed), abs(speed))
 	update_rpm(gas, brake, delta)
 	snap()
@@ -92,6 +149,32 @@ func drive(gas: float, brake: float, turn: float, delta: float):
 		if spec.get("rear_steer", false):
 			st = 0.0 if w.front else steer * max_angle
 		w.node.transform.basis = Basis(Vector3.UP, st) * b
+
+# тюки та інші легкі предмети техніка відсуває, а не впирається в них назавжди
+# повертає true, якщо впиралися тільки в предмети, які вдалося зрушити
+func push_objects(delta: float) -> bool:
+	var pushed = []
+	var only_light = get_slide_count() > 0
+	for i in get_slide_count():
+		var hit = get_slide_collision(i)
+		var o = hit.collider
+		if o == null or not o.is_in_group("pushable"):
+			only_light = false
+			continue
+		if o in pushed:
+			continue
+		pushed.append(o)
+		var dir = -hit.normal
+		dir.y = 0
+		var step = dir.normalized() * abs(speed) * delta
+		var to = o.translation + step
+		if world.passable(to.x, to.z):
+			if o.move_and_collide(step) != null:
+				only_light = false
+			o.translation.y = world.height(o.translation.x, o.translation.z)
+		else:
+			only_light = false
+	return only_light
 
 func update_rpm(gas, brake, delta):
 	if not engine_on:

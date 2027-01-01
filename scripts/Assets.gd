@@ -3,7 +3,7 @@ extends Reference
 
 static func cache() -> Dictionary:
 	if not Engine.has_meta("rl_assets"):
-		Engine.set_meta("rl_assets", {"mat": {}, "model": {}})
+		Engine.set_meta("rl_assets", {"mat": {}, "model": {}, "raw": {}, "bmat": {}})
 	return Engine.get_meta("rl_assets")
 
 static func tex(name):
@@ -141,3 +141,57 @@ static func add_colliders(body: CollisionObject, name: String):
 		s.shape = b
 		s.translation = Vector3(c[0], c[1], c[2])
 		body.add_child(s)
+
+# сирі дані моделі для об'єднання копій (Batch.gd)
+static func raw(name) -> Array:
+	var c = cache().raw
+	if c.has(name):
+		return c[name]
+	var out = []
+	for p in read_bin("res://assets/models/%s.bin" % name).parts:
+		for s in p.surf:
+			if s.v.size() == 0:
+				continue
+			var r = {"m": s.m, "v": s.v, "n": s.n, "c": s.c, "u": s.u, "tq": {}}
+			if s.has("t"):
+				r["t"] = s.t
+			if s.m.begins_with("leaf_") or s.m.begins_with("card_"):
+				var h = PoolVector2Array()
+				h.resize(s.v.size())
+				for i in s.v.size():
+					h[i] = Vector2(s.v[i].y, 1.0)
+				r["h"] = h
+			out.append(r)
+	c[name] = out
+	return out
+
+# дотичні (для normal map), повернуті на один із 64 кутів; результат кешується
+static func tangents(src: Dictionary, yaw: float):
+	if not src.has("t"):
+		return null
+	var q = int(round(wrapf(yaw, 0.0, TAU) / TAU * 64.0)) % 64
+	if not src.tq.has(q):
+		var b = Basis(Vector3.UP, q * TAU / 64.0)
+		var t = src.t      # копія
+		for i in range(0, t.size(), 4):
+			var d = b.xform(Vector3(t[i], t[i + 1], t[i + 2]))
+			t[i] = d.x
+			t[i + 1] = d.y
+			t[i + 2] = d.z
+		src.tq[q] = t
+	return src.tq[q]
+
+static func batch_material(name) -> Material:
+	if not (name.begins_with("leaf_") or name.begins_with("card_")):
+		return material(name)
+	var c = cache().bmat
+	if not c.has(name):
+		var m = material(name).duplicate()
+		m.shader = load("res://shaders/foliage_batch.shader")
+		# duplicate() не завжди переносить параметри шейдера, задаємо явно
+		m.set_shader_param("tex", material(name).get_shader_param("tex"))
+		var sway = material(name).get_shader_param("sway")
+		if sway != null:
+			m.set_shader_param("sway", sway)
+		c[name] = m
+	return c[name]

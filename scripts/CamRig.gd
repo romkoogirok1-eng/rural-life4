@@ -116,7 +116,7 @@ func _process(delta):
 	var hit = {}
 	for up in [0, 12, 24]:
 		pos = focus + offset(cur.x, min(cur.y + up, 80), cur.z)
-		hit = space.intersect_ray(focus, pos, exclude)
+		hit = space.intersect_ray(focus, pos, exclude, 1)  # авто не смикають камеру
 		if hit.empty() or cur.z > 45.0:
 			hit = {}
 			break

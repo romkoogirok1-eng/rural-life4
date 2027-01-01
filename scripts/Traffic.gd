@@ -12,6 +12,8 @@ var locks = {}
 var count = 14
 var rng = RandomNumberGenerator.new()
 var engine_stream
+var spawn_wait = 0.0
+var held_by_player = false   # попереду гравець або техніка: крізь них не їдемо
 
 func _ready():
 	rng.randomize()
@@ -114,6 +116,12 @@ func spawn(focus: Vector3, near: float) -> bool:
 			continue
 		var name = MODELS[rng.randi() % MODELS.size()]
 		var node = A.spawn(name, self)
+		# фізичне тіло авто: гравець і техніка не проходять крізь нього
+		var body = KinematicBody.new()
+		body.collision_layer = 4
+		body.collision_mask = 2
+		A.add_colliders(body, name)
+		node.add_child(body)
 		var wheels = []
 		for n in node.get_children():
 			if n.name.begins_with("wheel_"):
@@ -127,7 +135,7 @@ func spawn(focus: Vector3, near: float) -> bool:
 		snd.pitch_scale = 0.75 if truck else 1.0
 		node.add_child(snd)
 		snd.play(rng.randf() * 1.0)
-		var c = {"node": node, "path": path, "i": i, "t": 0.0, "v": 0.0, "edge": ei, "fwd": fwd, "truck": truck, "wheels": wheels, "snd": snd,
+		var c = {"body": body, "node": node, "path": path, "i": i, "t": 0.0, "v": 0.0, "edge": ei, "fwd": fwd, "truck": truck, "wheels": wheels, "snd": snd,
 			"base": snd.pitch_scale, "limits": [[0, speed_of(ei, truck)]], "turns": [], "mood": rng.randf_range(0.82, 1.12), "len": 3.6 if truck else 2.4, "stuck": 0.0, "spin": 0.0}
 		c.v = speed_of(ei, truck) * c.mood
 		cars.append(c)
@@ -156,6 +164,7 @@ func place(c):
 func clear_ahead(c, fwd: Vector3) -> float:
 	# відстань до найближчої перешкоди попереду
 	var best = 1000.0
+	held_by_player = false
 	var p = c.node.translation
 	for o in cars:
 		if o == c:
@@ -172,7 +181,17 @@ func clear_ahead(c, fwd: Vector3) -> float:
 		var along = rel.dot(fwd)
 		if along > 0 and along < 30.0 and abs(rel.x * fwd.z - rel.z * fwd.x) < 2.6:
 			best = min(best, along - c.len - 2.0)
+			if along < c.len + 6.0:
+				held_by_player = true
 	return best
+
+# чи зачепить авто гравця або техніку, проїхавши ще dist метрів
+func would_hit(c, fwd: Vector3, dist: float) -> bool:
+	var p = c.node.translation
+	for o in obstacles:
+		if is_instance_valid(o) and o.visible and o.translation.distance_squared_to(p) < 100.0:
+			return c.body.test_move(c.body.global_transform, fwd * (dist + 0.1))
+	return false
 
 func update(delta: float, focus: Vector3):
 	for c in cars.duplicate():
@@ -180,8 +199,11 @@ func update(delta: float, focus: Vector3):
 			remove(c)
 	while cars.size() > count:
 		remove(cars[-1])
-	if cars.size() < count:
-		spawn(focus, 110.0)
+	# якщо вільного місця нема, не шукаємо його щокадру
+	spawn_wait -= delta
+	if cars.size() < count and spawn_wait <= 0.0:
+		if not spawn(focus, 110.0):
+			spawn_wait = 0.5
 	for c in cars:
 		while c.path.size() - c.i < 14:
 			extend(c)
@@ -212,11 +234,14 @@ func update(delta: float, focus: Vector3):
 		var gap = clear_ahead(c, fwd)
 		if gap < 4.0 + c.v * 1.1:
 			target = min(target, max(0.0, gap - 2.5) * 0.9)
-		if c.stuck > 14.0:
+		if c.stuck > 14.0 and not held_by_player:
 			target = max(target, 3.0)
 		c.stuck = c.stuck + delta if c.v < 0.4 else max(0.0, c.stuck - delta * 2.0)
 		c.v = move_toward(c.v, target, (9.0 if target < c.v else 3.0) * delta)
 		var move = c.v * delta
+		if move > 0.0 and would_hit(c, fwd, move):
+			c.v = 0.0
+			move = 0.0
 		while move > 0 and c.i < c.path.size() - 2:
 			var seg = c.path[c.i].distance_to(c.path[c.i + 1])
 			var left = seg * (1.0 - c.t)

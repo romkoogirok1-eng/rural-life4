@@ -34,6 +34,8 @@ var ghost_rot = 0.0
 var ghost_ok = false
 var ghost_mouse = false
 var save_timer = 20.0
+var water = 0.0
+var water_timer = 0.0
 
 func _ready():
 	get_tree().set_quit_on_go_back(false)
@@ -56,7 +58,7 @@ func _ready():
 	audio.cfg = cfg
 	add_child(audio)
 	traffic.world = world
-	traffic.obstacles = [player] + vehicles
+	traffic.obstacles = [player] + vehicles + implements
 	add_child(traffic)
 	var layer = CanvasLayer.new()
 	add_child(layer)
@@ -170,7 +172,10 @@ func spawn_start():
 	var v = add_vehicle("tractor_start", -5, 3, 0)
 	last_vehicle = v
 	for i in 8:
-		var b = StaticBody.new()
+		var b = KinematicBody.new()
+		b.add_to_group("pushable")
+		b.collision_layer = 1 | 2
+		b.collision_mask = 1 | 4
 		var x = 12 + (i % 4) * 1.8
 		var z = -5 + int(i / 4) * 1.8
 		b.translation = Vector3(x, world.ground(x, z), z)
@@ -196,7 +201,7 @@ func restore():
 		v.rotation.y = st.tractor[2]
 		v.snap()
 	player.translation.y = world.height(player.translation.x, player.translation.z)
-	traffic.obstacles = [player] + vehicles
+	traffic.obstacles = [player] + vehicles + implements
 
 func save_game():
 	for node in records:
@@ -245,7 +250,7 @@ func on_buy(item):
 	if index < 0:
 		return
 	spawn_owned(eco.owned[index])
-	traffic.obstacles = [player] + vehicles
+	traffic.obstacles = [player] + vehicles + implements
 	audio.play("ui_buy")
 	shop.say("Придбано: %s — чекає на майданчику біля вашої ферми" % item.name)
 
@@ -292,6 +297,7 @@ func check_place() -> String:
 			hmax = max(hmax, h)
 	if hmax - hmin > 0.9:
 		return "Занадто крутий схил"
+	world.ensure_bodies(ghost_pos, max(hi.x - lo.x, hi.z - lo.z) + 5.0)
 	var q = PhysicsShapeQueryParameters.new()
 	var box = BoxShape.new()
 	box.extents = Vector3((hi.x - lo.x) * 0.5, 1.5, (hi.z - lo.z) * 0.5)
@@ -471,9 +477,9 @@ func on_action(id):
 
 func nearest_vehicle():
 	var best = null
-	var bd = 4.2
+	var bd = 1.8      # метрів від борту, а не від центру: працює і для великих комбайнів
 	for v in vehicles:
-		var d = v.translation.distance_to(player.translation)
+		var d = v.distance_to_body(player.translation)
 		if d < bd:
 			bd = d
 			best = v
@@ -497,7 +503,8 @@ func toggle_vehicle():
 			return
 		var from = driving.translation + Vector3.UP
 		var basis = driving.transform.basis
-		for offset in [-basis.x * 2.3, basis.x * 2.3, basis.z * 4.0, -basis.z * 4.0]:
+		var side = driving.half_width + 1.0
+		for offset in [-basis.x * side, basis.x * side, basis.z * (driving.rear + 1.2), basis.z * (driving.front - 2.2)]:
 			var to = from + offset
 			if world.passable(to.x, to.z) and get_world().direct_space_state.intersect_ray(from, to, [driving, player]).empty():
 				player.translation = Vector3(to.x, world.height(to.x, to.z), to.z)
@@ -648,18 +655,23 @@ func _process(delta):
 	var active = sky_screen == "" or sky_screen == "place"
 	var target = driving if driving else player
 	var view = target.translation + cam.pan
+	world.keep_near = target.translation
 	world.update_streaming(view, delta)
 	traffic.visible = true
 	if sky_screen != "pause" and sky_screen != "settings":
 		traffic.update(min(delta, 0.1), view)
 	listener.translation = target.translation + Vector3(0, 3, 0)
 	listener.rotation.y = deg2rad(cam.cur.x)
-	var water = 0.0
-	for r in [6.0, 18.0, 34.0]:
-		for a in 8:
-			var q = view + Vector3(r, 0, 0).rotated(Vector3.UP, a * TAU / 8)
-			if water == 0.0 and world.ground(q.x, q.z) < world.water_y:
-				water = 1.0 - r / 45.0
+	# пошук води для звуку: 4 рази на секунду достатньо
+	water_timer -= delta
+	if water_timer <= 0.0:
+		water_timer = 0.25
+		water = 0.0
+		for r in [6.0, 18.0, 34.0]:
+			for a in 8:
+				var q = view + Vector3(r, 0, 0).rotated(Vector3.UP, a * TAU / 8)
+				if water == 0.0 and world.ground(q.x, q.z) < world.water_y:
+					water = 1.0 - r / 45.0
 	audio.update(delta, driving if driving else (last_vehicle if audio.mode == "stopping" else null), world.surface(target.translation.x, target.translation.z), water)
 	if sky_screen == "":
 		update_prompts()

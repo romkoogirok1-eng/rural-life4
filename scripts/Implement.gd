@@ -15,6 +15,8 @@ func setup(item_id, w):
 	world = w
 
 func _ready():
+	collision_layer = 1 | 2
+	collision_mask = 1 | 4
 	add_child(visual)
 	var model = A.spawn(id, visual)
 	var m = A.model(id)
@@ -51,6 +53,8 @@ func attach(t):
 func detach():
 	if tractor:
 		tractor.implement = null
+		# після відчеплення трактор знову не може проїхати крізь знаряддя
+		tractor.remove_collision_exception_with(self)
 	tractor = null
 	shape.disabled = false
 

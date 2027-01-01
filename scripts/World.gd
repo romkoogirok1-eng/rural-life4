@@ -1,6 +1,14 @@
 extends Spatial
 # Великий світ 2000x2000 м: дані з gen/world.py, підвантаження ділянок навколо гравця
 const A = preload("res://scripts/Assets.gd")
+const Batch = preload("res://scripts/Batch.gd")
+const CELLS = 3            # кожна ділянка 125 м ділиться на 3x3 сектори
+const VEG_EXTRA = 50.0     # трава й культури: veg_dist + стільки метрів від гравця
+const TREE_EXTRA = 50.0    # детальні дерева: tree_dist + стільки метрів, далі спрощені
+const MAX_VERTS = 60000    # більші меші ділимо, щоб не було ривків під час завантаження
+var jobs = []              # черга побудови об'єднаних мешів
+var lod_focus = Vector3(1e9, 0, 1e9)
+var lod_settings = []
 var HALF = 1000.0
 var CH = 125.0
 var N = 16
@@ -18,6 +26,7 @@ var tree_dist = 120.0
 var density = 1.0
 var queue = []
 var focus = Vector3.ZERO
+var keep_near = Vector3.ZERO   # гравець/техніка: тут колізії не прибираємо, навіть коли камера зсунута
 var sails = []
 var decks = []
 
@@ -109,11 +118,20 @@ func category(name: String) -> String:
 		return "small"
 	return "big"
 
+func _exit_tree():
+	for c in chunks.values():
+		for cell in c.cells:
+			cell.job.clear()
+		c.small.job.clear()
+	jobs.clear()
+
 func update_streaming(p: Vector3, delta: float):
 	focus = p
-	for s in sails:
-		if is_instance_valid(s):
-			s.rotate_z(delta * 0.5)
+	for i in range(sails.size() - 1, -1, -1):
+		if is_instance_valid(sails[i]):
+			sails[i].rotate_z(delta * 0.5)
+		else:
+			sails.remove(i)
 	var want = []
 	var c0 = int((p.x + HALF) / CH)
 	var c1 = int((p.z + HALF) / CH)
@@ -127,6 +145,11 @@ func update_streaming(p: Vector3, delta: float):
 		var c = chunks[k]
 		c.dist = chunk_dist(c.cx, c.cz, p)
 		if c.dist > view_dist + 50.0:
+			c.dead = true
+			# розірвати взаємні посилання "сектор <-> завдання", інакше пам'ять не звільниться
+			for cell in c.cells:
+				cell.job.clear()
+			c.small.job.clear()
 			c.node.queue_free()
 			low[k].visible = true
 			chunks.erase(k)
@@ -134,24 +157,49 @@ func update_streaming(p: Vector3, delta: float):
 		want.sort_custom(self, "nearest")
 		start_chunk(want[0][1], want[0][2])
 	var t0 = OS.get_ticks_usec()
-	while not queue.empty() and OS.get_ticks_usec() - t0 < 5000:
+	while not queue.empty() and OS.get_ticks_usec() - t0 < 4000:
 		step_queue()
+	# рівні деталізації перераховуємо, лише коли щось змінилося
+	var now = [veg_dist, tree_dist, density]
+	if now != lod_settings:
+		if lod_settings.size() == 3 and lod_settings[2] != density:
+			for c in chunks.values():
+				for cell in c.cells:
+					drop(cell, "veg")
+		lod_settings = now
+		lod_focus = Vector3(1e9, 0, 1e9)
+	var moved = p.distance_to(lod_focus) > 2.0
+	if moved:
+		lod_focus = p
 	for c in chunks.values():
-		apply_lod(c)
+		if moved or c.dirty:
+			apply_lod(c)
+	var t1 = OS.get_ticks_usec()
+	while not jobs.empty() and OS.get_ticks_usec() - t1 < 3000:
+		step_job(next_job())
 
 func nearest(a, b):
 	return a[0] < b[0]
 
 func load_now(p: Vector3, radius: float):
+	focus = p
+	keep_near = p
 	for cz in N:
 		for cx in N:
 			if chunk_dist(cx, cz, p) <= radius and not chunks.has(key(cx, cz)):
 				start_chunk(cx, cz)
-				while not queue.empty():
-					step_queue()
-	focus = p
+	while not queue.empty():
+		step_queue()
 	for c in chunks.values():
 		c.dist = chunk_dist(c.cx, c.cz, p)
+		apply_lod(c)
+	# одразу будуємо лише ближнє, решта довантажиться за кілька кадрів
+	while not jobs.empty():
+		var j = next_job()
+		if j == null or j.pri > 80.0:
+			break
+		step_job(j)
+	for c in chunks.values():
 		apply_lod(c)
 
 func start_chunk(cx, cz):
@@ -159,11 +207,17 @@ func start_chunk(cx, cz):
 	var node = Spatial.new()
 	node.visible = false
 	add_child(node)
-	var c = {"node": node, "cx": cx, "cz": cz, "dist": chunk_dist(cx, cz, focus), "groups": {}, "body": null, "data": data}
-	for g in ["veg", "tree", "tree_lod", "small", "big"]:
-		var s = Spatial.new()
-		node.add_child(s)
-		c.groups[g] = s
+	var c = {"node": node, "cx": cx, "cz": cz, "dist": chunk_dist(cx, cz, focus), "data": data,
+		"cells": [], "small": {}, "big": null, "dirty": true, "dead": false, "ready": false}
+	var w = CH / CELLS
+	for i in CELLS * CELLS:
+		var x0 = -HALF + cx * CH + (i % CELLS) * w
+		var z0 = -HALF + cz * CH + int(i / CELLS) * w
+		c.cells.append({"x": x0, "z": z0, "veg": {}, "tree": {}, "col": {}, "node": {}, "job": {}, "body": null})
+	c.big = Spatial.new()
+	node.add_child(c.big)
+	# "small" тримаємо як один сектор на всю ділянку
+	c.small = {"x": -HALF + cx * CH, "z": -HALF + cz * CH, "small": {}, "node": {}, "job": {}}
 	chunks[key(cx, cz)] = c
 	queue.append(["terrain", c, data.terrain])
 	for m in data.mesh:
@@ -175,7 +229,7 @@ func start_chunk(cx, cz):
 func step_queue():
 	var t = queue.pop_front()
 	var c = t[1]
-	if not is_instance_valid(c.node):
+	if c.dead:
 		return
 	match t[0]:
 		"terrain", "mesh":
@@ -190,80 +244,242 @@ func step_queue():
 		"inst":
 			add_instances(c, t[2], c.data.inst[t[2]])
 		"done":
+			c.ready = true
+			c.dirty = true
 			c.node.visible = true
 			low[key(c.cx, c.cz)].visible = false
-			apply_lod(c)
 
-func make_multi(parent, mesh, list: PoolRealArray, shadows: bool):
+func make_multi(parent, mesh, list: PoolRealArray):
 	var mm = MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.mesh = mesh
 	var n = list.size() / 5
 	mm.instance_count = n
-	# перемішаний порядок, щоб зменшення густоти було рівномірним
-	var step = 7919
 	for i in n:
-		var k = ((i * step) % n) * 5
+		var k = i * 5
 		var basis = Basis(Vector3.UP, list[k + 3]).scaled(Vector3.ONE * list[k + 4])
 		mm.set_instance_transform(i, Transform(basis, Vector3(list[k], list[k + 1], list[k + 2])))
 	var node = MultiMeshInstance.new()
 	node.multimesh = mm
-	if not shadows:
-		node.cast_shadow = GeometryInstance.SHADOW_CASTING_SETTING_OFF
 	parent.add_child(node)
+
+func cell_of(c, x: float, z: float) -> int:
+	var w = CH / CELLS
+	var i = int(clamp((x - (-HALF + c.cx * CH)) / w, 0, CELLS - 1))
+	var j = int(clamp((z - (-HALF + c.cz * CH)) / w, 0, CELLS - 1))
+	return j * CELLS + i
+
+func add_to(dict: Dictionary, name: String, value: int):
+	if not dict.has(name):
+		dict[name] = []
+	dict[name].append(value)
 
 func add_instances(c, name: String, list: PoolRealArray):
 	var cat = category(name)
+	var n = list.size() / 5
+	if not A.model(name).col.empty():
+		for i in n:
+			add_to(c.cells[cell_of(c, list[i * 5], list[i * 5 + 2])].col, name, i)
 	if name == "windmill":
 		for k in range(0, list.size(), 5):
-			var w = A.spawn(name, c.groups.big)
+			var w = A.spawn(name, c.big)
 			w.translation = Vector3(list[k], list[k + 1], list[k + 2])
 			w.rotation.y = list[k + 3]
 			if w.has_node("sails"):
 				sails.append(w.get_node("sails"))
 		return
-	for p in A.model(name).parts:
-		if p.mesh.get_surface_count() > 0:
-			make_multi(c.groups[cat], p.mesh, list, cat != "veg")
-	if cat == "tree":
-		for p in A.model(name + "_lod").parts:
-			if p.mesh.get_surface_count() > 0:
-				make_multi(c.groups.tree_lod, p.mesh, list, false)
+	match cat:
+		"big":
+			# будівлі: копій мало, спільний меш економить пам'ять
+			for p in A.model(name).parts:
+				if p.mesh.get_surface_count() > 0:
+					make_multi(c.big, p.mesh, list)
+		"small":
+			for i in n:
+				add_to(c.small.small, name, i)
+		"tree":
+			for i in n:
+				add_to(c.cells[cell_of(c, list[i * 5], list[i * 5 + 2])].tree, name, i)
+		"veg":
+			# зберігаємо порядковий номер у перемішаному порядку, як для густоти раніше
+			for i in n:
+				var k = ((i * 7919) % n) * 5
+				add_to(c.cells[cell_of(c, list[k], list[k + 2])].veg, name, i)
 
+# ---------- об'єднані меші ----------
+func rect_dist(x0: float, z0: float, w: float) -> float:
+	var dx = max(max(x0 - focus.x, 0.0), focus.x - x0 - w)
+	var dz = max(max(z0 - focus.z, 0.0), focus.z - z0 - w)
+	return Vector2(dx, dz).length()
+
+func request(c, cell, group: String, pri: float):
+	if cell.node.has(group) or cell.job.has(group):
+		if cell.job.has(group):
+			cell.job[group].pri = pri
+		return
+	var items = cell.tree if group.begins_with("tree") else cell[group]
+	if items.empty():
+		return
+	var node = Spatial.new()
+	node.visible = false
+	node.translation = Vector3(cell.x, 0, cell.z)
+	c.node.add_child(node)
+	var job = {"c": c, "cell": cell, "group": group, "node": node, "pri": pri, "names": items.keys(),
+		"ni": 0, "ii": 0, "batches": {}, "dead": false}
+	cell.job[group] = job
+	jobs.append(job)
+
+func drop(cell, group: String):
+	if cell.job.has(group):
+		cell.job[group].dead = true
+		cell.job[group].node.queue_free()
+		cell.job.erase(group)
+	if cell.node.has(group):
+		cell.node[group].queue_free()
+		cell.node.erase(group)
+
+func next_job():
+	var best = null
+	for i in range(jobs.size() - 1, -1, -1):
+		var j = jobs[i]
+		if j.dead or j.c.dead:
+			jobs.remove(i)
+		elif best == null or j.pri < best.pri:
+			best = j
+	return best
+
+func flush(job, mat: String):
+	var b = job.batches[mat]
+	var mi = MeshInstance.new()
+	mi.mesh = b.mesh(A.batch_material(mat))
+	if job.group == "veg" or job.group == "tree_lod":
+		mi.cast_shadow = GeometryInstance.SHADOW_CASTING_SETTING_OFF
+	job.node.add_child(mi)
+	job.batches.erase(mat)
+
+# один невеликий крок побудови (приблизно кілька мілісекунд)
+func step_job(job):
+	if job == null:
+		return
+	var items = job.cell.tree if job.group.begins_with("tree") else job.cell[job.group]
+	if job.ni < job.names.size():
+		var name = job.names[job.ni]
+		var list = job.c.data.inst[name]
+		var ids = items[name]
+		var n = list.size() / 5
+		var limit = int(n * density)
+		var surfaces = A.raw(name + "_lod" if job.group == "tree_lod" else name)
+		var origin = job.node.translation
+		var done = 0
+		while job.ii < ids.size() and done < 32:
+			var i = ids[job.ii]
+			job.ii += 1
+			done += 1
+			var k = i * 5
+			if job.group == "veg":
+				if i >= limit:
+					continue
+				k = ((i * 7919) % n) * 5
+			var yaw = list[k + 3]
+			var size = list[k + 4]
+			var turn = Basis(Vector3.UP, yaw)
+			var xf = Transform(turn.scaled(Vector3.ONE * size), Vector3(list[k], list[k + 1], list[k + 2]) - origin)
+			var rot = Transform(turn, Vector3.ZERO)
+			for src in surfaces:
+				if not job.batches.has(src.m):
+					var b = Batch.new()
+					b.mat = src.m
+					job.batches[src.m] = b
+				job.batches[src.m].add(src, xf, rot, size, A.tangents(src, yaw))
+				if job.batches[src.m].size() >= MAX_VERTS:
+					flush(job, src.m)
+		if job.ii >= ids.size():
+			job.ni += 1
+			job.ii = 0
+	elif not job.batches.empty():
+		flush(job, job.batches.keys()[0])
+	else:
+		jobs.erase(job)
+		job.cell.job.erase(job.group)
+		job.cell.node[job.group] = job.node
+		job.c.dirty = true
+
+# ---------- рівні деталізації та колізії ----------
 func apply_lod(c):
+	if not c.ready:
+		return
+	c.dirty = false
 	var d = c.dist
-	var g = c.groups
-	g.veg.visible = d < veg_dist
-	g.tree.visible = d < tree_dist
-	g.tree_lod.visible = d >= tree_dist
-	g.small.visible = d < tree_dist + 60.0
-	if d < veg_dist and c.get("density", -1.0) != density:
-		c["density"] = density
-		for m in g.veg.get_children():
-			m.multimesh.visible_instance_count = int(m.multimesh.instance_count * density)
-	if d < 40.0 and c.body == null and c.node.visible:
-		c.body = make_body(c)
-	elif d > 90.0 and c.body != null:
-		c.body.queue_free()
-		c.body = null
+	var w = CH / CELLS
 
-func make_body(c) -> StaticBody:
+	var s = c.small
+	var show_small = d < tree_dist + 60.0
+	if d < tree_dist + 85.0:
+		request(c, s, "small", d - 20.0)
+	elif d > tree_dist + 120.0:
+		drop(s, "small")
+	if s.node.has("small"):
+		s.node.small.visible = show_small
+
+	for cell in c.cells:
+		var cd = rect_dist(cell.x, cell.z, w)
+
+		var veg_limit = veg_dist + VEG_EXTRA
+		if d < veg_dist + 20.0 and cd < veg_limit + 15.0:
+			request(c, cell, "veg", cd)
+		elif cd > veg_limit + 40.0 or d > veg_dist + 45.0:
+			drop(cell, "veg")
+		if cell.node.has("veg"):
+			cell.node.veg.visible = d < veg_dist and cd < veg_limit
+
+		var tree_limit = tree_dist + TREE_EXTRA
+		if d < tree_dist + 20.0 and cd < tree_limit + 15.0:
+			request(c, cell, "tree", cd - 10.0)
+		elif cd > tree_limit + 45.0 or d > tree_dist + 45.0:
+			drop(cell, "tree")
+		var full = d < tree_dist and cd < tree_limit and cell.node.has("tree")
+		if not full:
+			request(c, cell, "tree_lod", cd - 1000.0)
+		if cell.node.has("tree"):
+			cell.node.tree.visible = full
+		if cell.node.has("tree_lod"):
+			cell.node.tree_lod.visible = not full
+
+		var px = max(max(cell.x - keep_near.x, 0.0), keep_near.x - cell.x - w)
+		var pz = max(max(cell.z - keep_near.z, 0.0), keep_near.z - cell.z - w)
+		var body_dist = min(cd, Vector2(px, pz).length())
+		if body_dist < 55.0 and cell.body == null:
+			cell.body = make_body(c, cell)
+		elif body_dist > 90.0 and cell.body != null:
+			cell.body.queue_free()
+			cell.body = null
+
+# колізії там, де гравець хоче щось поставити, навіть якщо це далеко від нього
+func ensure_bodies(p: Vector3, radius: float):
+	var old = focus
+	focus = p
+	for c in chunks.values():
+		for cell in c.cells:
+			if c.ready and cell.body == null and rect_dist(cell.x, cell.z, CH / CELLS) < radius:
+				cell.body = make_body(c, cell)
+	focus = old
+
+func make_body(c, cell) -> StaticBody:
 	var body = StaticBody.new()
-	c.node.add_child(body)
-	for name in c.data.inst:
-		var col = A.model(name).col
-		if col.empty():
-			continue
+	for name in cell.col:
 		var list = c.data.inst[name]
-		for b in col:
+		for b in A.model(name).col:
+			# як і раніше: масштаб копії впливає лише на зсув коробки
 			var shape = BoxShape.new()
 			shape.extents = Vector3(b[3], b[4], b[5]) * 0.5
-			for k in range(0, list.size(), 5):
+			for i in cell.col[name]:
+				var k = i * 5
 				var s = CollisionShape.new()
 				s.shape = shape
 				var basis = Basis(Vector3.UP, list[k + 3])
 				s.transform = Transform(basis, Vector3(list[k], list[k + 1], list[k + 2]) + basis.xform(Vector3(b[0], b[1], b[2]) * list[k + 4]))
 				body.add_child(s)
+	c.node.add_child(body)
 	return body
 
 func loading() -> bool:

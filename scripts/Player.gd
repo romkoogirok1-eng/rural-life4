@@ -9,6 +9,8 @@ var shape
 var vel = Vector3.ZERO
 
 func _ready():
+	collision_layer = 1 | 2
+	collision_mask = 1 | 4
 	var c = CollisionShape.new()
 	var s = CapsuleShape.new()
 	s.radius = 0.35
