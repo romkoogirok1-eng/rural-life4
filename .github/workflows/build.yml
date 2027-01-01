@@ -51,8 +51,9 @@ jobs:
           export/android/debug_keystore_pass = "android"
           EOF
 
-      - name: Export Windows 32-bit EXE and Android APK
+      - name: Import Resources and Export EXE/APK
         run: |
+          timeout 45s ./godot --no-window --editor --quit || true
           cat << 'EOF' > export_presets.cfg
           [preset.0]
           name="Windows Desktop"
