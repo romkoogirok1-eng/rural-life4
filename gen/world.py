@@ -236,6 +236,28 @@ H = np.maximum(H, -0.3) * flat * np.clip((wd - 8) / 110, 0, 1)
 H = gaussian_filter(H, 1.0)
 H = np.where(wd < 6, np.minimum(H, -2.4 * np.clip((6 - wd) / 5.0, 0, 1)), H)
 
+# ---------- полотно доріг: рельєф під дорогою вирівняний упоперек і згладжений уздовж ----------
+from scipy.ndimage import gaussian_filter1d
+from scipy.spatial import cKDTree
+def _sample(P):
+    return map_coordinates(H, [(P[:, 1] + HALF)/STEP, (P[:, 0] + HALF)/STEP], order=1, mode="nearest")
+_pts = []; _prof = []; _half = []
+for r in roads:
+    d = [r["pts"][0]]
+    for p, q in zip(r["pts"][:-1], r["pts"][1:]):
+        n = max(1, int(np.linalg.norm(q - p)))
+        d += [p + (q - p)*k/n for k in range(1, n + 1)]
+    d = np.array(d); _pts.append(d); _prof.append(gaussian_filter1d(_sample(d), 14, mode="nearest")); _half.append(np.full(len(d), r["w"]/2))
+_pts = np.concatenate(_pts); _prof = np.concatenate(_prof); _half = np.concatenate(_half)
+_t = cKDTree(_pts)
+_d, _i = _t.query(np.stack([GX, GZ], -1), k=12, distance_upper_bound=30)
+_ok = np.isfinite(_d); _i = np.where(_ok, _i, 0); _d = np.where(_ok, _d, 1e3)
+_wt = np.where(_ok, 1.0/(_d*_d + 4.0), 0)
+_target = (_wt*_prof[_i]).sum(-1) / (_wt.sum(-1) + 1e-12)
+_k = np.clip((_half[_i[..., 0]] + 13.0 - _d[..., 0]) / 8.0, 0, 1)
+_k *= (wd >= 8)
+H = H + (_target - H)*_k*_k*(3 - 2*_k)
+
 def height(x, z):
     """та сама інтерполяція по трикутниках, що й у грі"""
     fx = np.clip((np.asarray(x, float) + HALF) / STEP, 0, NG - 1.001)
@@ -807,7 +829,6 @@ for c, R in JUNC:
         patch_mesh(c, R, ext, sh, "gnd_shoulder", .045, .1, (.9, .86, .8))
         sd = patch_mask(c, ext, asph, 0, 9.0, ring)
         patch_mesh(c, R, ext, sd, "gnd_asphalt", .134, .4, (1.0, 1.0, 1.0))
-        contour_line(c, R, ext, sd, .45, .15)
     else:
         sh = sd
     # усе тверде покриття латки — без трави
@@ -858,9 +879,10 @@ for ri, r in enumerate(roads):
                 mid = (p0 + p1)/2
                 if near_ring(mid, 11.0 if dash else 0.0): continue
                 inside = any(np.linalg.norm(mid - c) < R - .6 for c, R in JUNC)
-                if inside and (not dash or any(k != ri and t.query(mid)[0] < 5.0 for k, t in ASPH if np.linalg.norm(DS[k][[0, -1]] - mid, axis=1).min() > 14)): continue
+                side = mid + np.array([-u0[1], u0[0]])*lat*w/2
+                if inside and any(k != ri and t.query(side)[0] < (5.0 if dash else 2.8) for k, t in ASPH if not dash or np.linalg.norm(DS[k][[0, -1]] - mid, axis=1).min() > 14): continue
                 pts2 = np.array([p0 + np.array([-u0[1], u0[0]])*lat*w/2, p1 + np.array([-u1[1], u1[0]])*lat*w/2])
-                ribbon(pts2, .16, "matte", .15 if inside else off + .014, (.86,.86,.82), xs=(-1.0, 1.0), bridge=np.array([on_bridge(p0), on_bridge(p1)]))
+                ribbon(pts2, .16, "matte", .17 if inside else off + .03, (.86,.86,.82), xs=(-1.0, 1.0), bridge=np.array([on_bridge(p0), on_bridge(p1)]))
     # мости
     if br.any():
         idx = np.nonzero(br)[0]
@@ -1061,24 +1083,22 @@ for cz in range(NCH):
             INST[cz][cx][name] = a[~bad].ravel().tolist()
 print("прибрано з доріг:", removed)
 
-# ---------- ліхтарі та стовпи лише збоку від доріг ----------
+# ---------- ліхтарі лише на мощених вулицях сіл; стовпів і кущиків трави немає ----------
 road_trees = [(r, cKDTree(dense(r["pts"], .5))) for r in roads]
-kept_lamps = []; dropped = 0
+kept_lamps = []
 for cz in range(NCH):
     for cx in range(NCH):
-        INST[cz][cx].pop("card_grass", None)
-        for name in ("lamp", "pole"):
-            if name not in INST[cz][cx]: continue
-            out = []
-            for row in np.array(INST[cz][cx][name]).reshape(-1, 5):
-                p = row[[0, 2]]
-                if np.linalg.norm(p - RING_C) < 1.0: out.extend(row); continue
-                gap, typ = min(((t.query(p)[0] - r["w"]/2, r["type"]) for r, t in road_trees), key=lambda a: a[0])
-                if gap < 1.0 or gap > 4.5 or typ == "dirt" or any(np.linalg.norm(p - q) < 18 for q in kept_lamps):
-                    dropped += 1; continue
-                kept_lamps.append(p); out.extend(row)
-            INST[cz][cx][name] = [float(v) for v in out]
-print("ліхтарів і стовпів: лишилось", len(kept_lamps), "прибрано", dropped)
+        INST[cz][cx].pop("card_grass", None); INST[cz][cx].pop("pole", None)
+        if "lamp" not in INST[cz][cx]: continue
+        out = []
+        for row in np.array(INST[cz][cx]["lamp"]).reshape(-1, 5):
+            p = row[[0, 2]]
+            gap, typ = min(((t.query(p)[0] - r["w"]/2, r["type"]) for r, t in road_trees), key=lambda a: a[0])
+            village = any(np.linalg.norm(p - np.array(v["c"])) < v["r"]*.75 for v in VILLAGES.values())
+            if not village or typ == "dirt" or gap < 1.2 or gap > 3.5 or any(np.linalg.norm(p - q) < 45 for q in kept_lamps): continue
+            kept_lamps.append(p); out.extend(float(v) for v in row)
+        INST[cz][cx]["lamp"] = out
+print("ліхтарів лишилось", len(kept_lamps))
 
 # ---------- фізична поверхня = видиме дорожнє полотно (сітка 1 м, плитки 16 м) ----------
 ROAD_TILES = {}
