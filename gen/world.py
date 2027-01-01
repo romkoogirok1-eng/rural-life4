@@ -643,9 +643,7 @@ def ribbon(pts, width, mat, yoff, color=(1,1,1), xs=(-1.3, -1.0, -.55, -.2, .2, 
     nr = np.stack([-tang[:, 1], tang[:, 0]], 1)
     xs = np.array(xs); k = len(xs)
     P = pts[:, None, :] + nr[:, None, :] * (xs[None, :, None] * width/2)
-    Y = height(P[..., 0], P[..., 1]) + yoff
-    if bridge is not None:
-        Y = np.where(bridge[:, None], .28 + yoff, Y)
+    Y = road_base(P[..., 0], P[..., 1]) + yoff
     V = np.stack([P[..., 0], Y, P[..., 1]], 2)
     A = np.clip((1.22 - np.abs(xs))*2.6*fade, 0, 1)
     for i in range(len(pts) - 1):
@@ -668,6 +666,15 @@ def bridge_model(x, z):
     if BR[cz][cx] is None: BR[cz][cx] = Model()
     return BR[cz][cx]
 DECKS = []
+DECK_Y = .28
+_bp = [p for r in roads for p in r["pts"] if min(np.linalg.norm(RIVER - p, axis=1).min() - RIVER_W/2, np.linalg.norm(STREAM - p, axis=1).min() - 3.5) < 6.0]
+from scipy.spatial import cKDTree
+BRIDGE_TREE = cKDTree(np.array(_bp))
+def road_base(X, Z):
+    h = height(X, Z)
+    d = BRIDGE_TREE.query(np.stack([X, Z], -1))[0]
+    t = np.clip((20.0 - d) / 14.0, 0, 1)
+    return h + t*t*(3 - 2*t) * np.maximum(0, DECK_Y - h)
 
 RANK = {"path": 0, "dirt": 1, "gravel": 2, "asphalt": 3}
 from scipy.spatial import cKDTree
@@ -735,7 +742,7 @@ def patch_mesh(c, R, ext, sd, mat, yoff, grow, color):
     D = map_coordinates(sd, [(Z - c[1] + ext)/RES, (X - c[0] + ext)/RES], order=1)
     A = np.clip(.5 + (D + grow), 0, 1)
     A *= np.clip((R - np.hypot(X - c[0], Z - c[1]))/.8 + 1, 0, 1)
-    Y = height(X, Z) + yoff
+    Y = road_base(X, Z) + yoff
     cells = {}
     for j in range(len(g) - 1):
         for i in range(len(g) - 1):
@@ -1054,6 +1061,55 @@ for cz in range(NCH):
             INST[cz][cx][name] = a[~bad].ravel().tolist()
 print("прибрано з доріг:", removed)
 
+# ---------- ліхтарі та стовпи лише збоку від доріг ----------
+road_trees = [(r, cKDTree(dense(r["pts"], .5))) for r in roads]
+kept_lamps = []; dropped = 0
+for cz in range(NCH):
+    for cx in range(NCH):
+        INST[cz][cx].pop("card_grass", None)
+        for name in ("lamp", "pole"):
+            if name not in INST[cz][cx]: continue
+            out = []
+            for row in np.array(INST[cz][cx][name]).reshape(-1, 5):
+                p = row[[0, 2]]
+                if np.linalg.norm(p - RING_C) < 1.0: out.extend(row); continue
+                gap, typ = min(((t.query(p)[0] - r["w"]/2, r["type"]) for r, t in road_trees), key=lambda a: a[0])
+                if gap < 1.0 or gap > 4.5 or typ == "dirt" or any(np.linalg.norm(p - q) < 18 for q in kept_lamps):
+                    dropped += 1; continue
+                kept_lamps.append(p); out.extend(row)
+            INST[cz][cx][name] = [float(v) for v in out]
+print("ліхтарів і стовпів: лишилось", len(kept_lamps), "прибрано", dropped)
+
+# ---------- фізична поверхня = видиме дорожнє полотно (сітка 1 м, плитки 16 м) ----------
+ROAD_TILES = {}
+def raster(a, b, c_, al):
+    x0 = int(math.ceil(min(a[0], b[0], c_[0]) - 1e-6)); x1 = int(math.floor(max(a[0], b[0], c_[0]) + 1e-6))
+    z0 = int(math.ceil(min(a[2], b[2], c_[2]) - 1e-6)); z1 = int(math.floor(max(a[2], b[2], c_[2]) + 1e-6))
+    det = (b[2]-c_[2])*(a[0]-c_[0]) + (c_[0]-b[0])*(a[2]-c_[2])
+    if abs(det) < 1e-9: return
+    for z in range(z0, z1 + 1):
+        for x in range(x0, x1 + 1):
+            u = ((b[2]-c_[2])*(x-c_[0]) + (c_[0]-b[0])*(z-c_[2])) / det
+            v = ((c_[2]-a[2])*(x-c_[0]) + (a[0]-c_[0])*(z-c_[2])) / det
+            w = 1 - u - v
+            if min(u, v, w) < -1e-6 or u*al[0] + v*al[1] + w*al[2] < .5: continue
+            y = u*a[1] + v*b[1] + w*c_[1]
+            gx = x + int(HALF); gz = z + int(HALF)
+            # вершини на межі плиток записуємо в обидві
+            for tx in {gx // 16, (gx - 1) // 16}:
+                for tz in {gz // 16, (gz - 1) // 16}:
+                    i = gx - tx*16; j = gz - tz*16
+                    if tx < 0 or tz < 0 or not (0 <= i <= 16 and 0 <= j <= 16): continue
+                    t = ROAD_TILES.setdefault(tz*125 + tx, np.full(289, -1000.0))
+                    t[j*17 + i] = max(t[j*17 + i], y)
+for row in BUF:
+    for cell in row:
+        for mat, b in cell.items():
+            if mat not in ("gnd_asphalt", "gnd_gravel", "gnd_dirt", "gnd_shoulder"): continue
+            V = np.concatenate(b.V); C = np.concatenate(b.C); I = np.concatenate(b.I).reshape(-1, 3)
+            for t in I: raster(V[t[0]], V[t[1]], V[t[2]], C[t, 3])
+print("плиток дорожнього полотна:", len(ROAD_TILES))
+
 # ---------- запис ----------
 total = 0
 LOW = []
@@ -1078,6 +1134,7 @@ for code, typ in ((3, "dirt"), (2, "gravel"), (1, "asphalt")):
         if r["type"] == typ: sd.line([g4(p) for p in r["pts"]], fill=code, width=2, joint="curve")
 sd.line([g4(p) for p in ring_line], fill=1, width=3, joint="curve")
 info = {
+    "road": {int(k): Floats(v) for k, v in ROAD_TILES.items()},
     "half": HALF, "chunk": CH, "n": NCH, "grid": NG, "step": STEP, "water_y": WATER_Y,
     "heights": Floats(H), "surf": Bytes(np.array(SG)), "river": V2(RIVER), "river_w": RIVER_W, "stream": V2(STREAM),
     "lakes": [list(map(float, l)) for l in LAKES], "decks": [Floats(d) for d in DECKS],
@@ -1092,8 +1149,7 @@ for r in roads[:len(EDGES)]:
     if r["type"] == "dirt": continue
     pts = r["pts"][::2]
     if np.linalg.norm(pts[-1] - r["pts"][-1]) > .1: pts = np.vstack([pts, r["pts"][-1]])
-    y = height(pts[:, 0], pts[:, 1]) + YOFF[r["type"]]
-    y = np.where([on_bridge(p) for p in pts], .38, y)
+    y = road_base(pts[:, 0], pts[:, 1]) + YOFF[r["type"]]
     edges.append({"a": names.index(r["a"]), "b": names.index(r["b"]), "type": r["type"], "p": V3(np.c_[pts[:, 0], y, pts[:, 1]])})
 info["edges"] = edges
 info["ring"] = {"node": names.index(RING_NODE), "r": RING_R}
