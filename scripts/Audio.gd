@@ -7,6 +7,7 @@ var mode = "off"      # off / starting / on / stopping
 var timer = 0.0
 var river_timer = 0.0
 var near_water = 0.0
+var engine_id = ""   # чий набір записів двигуна зараз звучить
 
 func stream(name, loop):
 	var s = load("res://assets/audio/%s.wav" % name)
@@ -74,6 +75,19 @@ func vol(name, lin, delta, rate = 10.0):
 	var cur = db2linear(p.volume_db)
 	p.volume_db = linear2db(max(0.0001, lerp(cur, lin, min(1.0, rate * delta))))
 
+# власні записи трактора: assets/audio/tractors/<id>_idle.wav, _mid.wav, _high.wav
+# якщо файлу немає, лишається загальний звук
+func use_engine(id: String):
+	if id == engine_id:
+		return
+	engine_id = id
+	for part in ["idle", "mid", "high"]:
+		var name = "engine_" + part
+		var own = "tractors/%s_%s" % [id, part]
+		var p = players[name]
+		p.stream = stream(own if ResourceLoader.exists("res://assets/audio/%s.wav" % own) else name, true)
+		p.play()
+
 func update(delta, vehicle, surface: int, water_close: float):
 	timer -= delta
 	if mode == "starting" and timer <= 0:
@@ -84,6 +98,7 @@ func update(delta, vehicle, surface: int, water_close: float):
 	var load_v = 0.0
 	var speed = 0.0
 	if vehicle:
+		use_engine(vehicle.id)
 		rpm = max(vehicle.rpm, 500.0)
 		load_v = vehicle.throttle
 		speed = abs(vehicle.speed)

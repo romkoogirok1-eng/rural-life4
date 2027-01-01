@@ -6,23 +6,29 @@ var target : Spatial
 var exclude = []
 var enabled = true
 var yaw = 32.0
-var pitch = 38.0
+var pitch = 50.0
+var follow_pause = 0.0   # після ручного повороту камера не перехоплює керування
+var look = Vector3.ZERO  # зсув погляду вперед за напрямком руху
 var dist = 22.0
 var pan = Vector3.ZERO
 var last = Vector3.ZERO
 var focus = Vector3.ZERO
-var cur = Vector3(32, 38, 22) # згладжені yaw, pitch, dist
+var cur = Vector3(32, 50, 22) # згладжені yaw, pitch, dist
 var fingers = {}
 
 func home():
 	yaw = 32.0
-	pitch = 38.0
+	pitch = 50.0
+	follow_pause = 0.0
 	dist = 22.0
 	pan = Vector3.ZERO
 
 func jump():
 	# миттєво поставити камеру на ціль (після телепортації)
 	pan = Vector3.ZERO
+	look = Vector3.ZERO
+	if cfg.v.follow_cam and target.has_method("drive"):
+		yaw = rad2deg(target.rotation.y)
 	focus = target.translation + Vector3.UP
 	last = target.translation
 	cur = Vector3(yaw, pitch, dist)
@@ -36,8 +42,9 @@ func offset(yw, pt, d) -> Vector3:
 
 func rotate_view(d):
 	var s = cfg.v.rot_sens * (-1.0 if cfg.v.invert else 1.0)
+	follow_pause = 4.0
 	yaw = wrapf(yaw - d.x * 0.3 * s, -180, 180)
-	pitch = clamp(pitch + d.y * 0.2 * cfg.v.rot_sens * (-1.0 if cfg.v.invert_y else 1.0), 18, 75)
+	pitch = clamp(pitch + d.y * 0.2 * cfg.v.rot_sens * (-1.0 if cfg.v.invert_y else 1.0), 45, 55)
 
 func zoom(f):
 	dist = clamp(dist * f, cfg.v.min_dist, cfg.v.max_dist)
@@ -99,12 +106,21 @@ func _process(delta):
 			move_view(-k * delta * 600.0)
 		var r = Input.get_action_strength("cam_rot_right") - Input.get_action_strength("cam_rot_left")
 		if r != 0.0:
+			follow_pause = 4.0
 			yaw = wrapf(yaw + r * delta * 90.0 * cfg.v.rot_sens, -180, 180)
 	var t = target.translation
 	if t.distance_to(last) > 0.02:
 		pan = pan.linear_interpolate(Vector3.ZERO, min(1.0, 3.0 * delta))
 	last = t
-	var f = t + pan
+	var ahead = Vector3.ZERO
+	follow_pause = max(0.0, follow_pause - delta)
+	if cfg.v.follow_cam and target.has_method("drive"):
+		ahead = -target.transform.basis.z * clamp(target.speed * 0.6, -3.0, 6.0)
+		# повертаємось за трактором лише під час руху, щоб на стоянці нічого не тремтіло
+		if follow_pause <= 0.0 and abs(target.speed) > 0.5:
+			yaw = wrapf(rad2deg(lerp_angle(deg2rad(yaw), target.rotation.y, min(1.0, 2.0 * delta))), -180, 180)
+	look = look.linear_interpolate(ahead, min(1.0, 2.0 * delta))
+	var f = t + pan + look
 	var w = min(1.0, cfg.v.smooth * delta)
 	focus = focus.linear_interpolate(f + Vector3.UP, min(1.0, cfg.v.smooth * 1.4 * delta))
 	cur.x = rad2deg(lerp_angle(deg2rad(cur.x), deg2rad(yaw), w))

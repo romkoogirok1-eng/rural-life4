@@ -29,6 +29,7 @@ var focus = Vector3.ZERO
 var keep_near = Vector3.ZERO   # гравець/техніка: тут колізії не прибираємо, навіть коли камера зсунута
 var sails = []
 var decks = []
+var road = {}          # плитки 16 м: висота видимого дорожнього полотна, крок 1 м
 
 func _ready():
 	info = A.read_bin("res://assets/world/world.bin")
@@ -40,6 +41,7 @@ func _ready():
 	water_y = info.water_y
 	heights = info.heights
 	surf = info.surf
+	road = info.get("road", {})
 	for d in info.decks:
 		var pts = []
 		for i in range(0, d.size() - 1, 2):
@@ -84,9 +86,33 @@ func on_deck(x: float, z: float) -> bool:
 
 func height(x: float, z: float) -> float:
 	var g = ground(x, z)
+	var r = road_height(x, z, g)
 	if g < 0.3 and on_deck(x, z):
-		return 0.36
-	return g
+		return max(r, 0.36)
+	return r
+
+# білінійна висота дорожнього полотна; поза дорогою повертає g
+func road_height(x: float, z: float, g: float) -> float:
+	var fx = clamp(x + HALF, 0.0, 2.0 * HALF - 0.001)
+	var fz = clamp(z + HALF, 0.0, 2.0 * HALF - 0.001)
+	var tx = int(fx) / 16
+	var tz = int(fz) / 16
+	var t = road.get(tz * 125 + tx)
+	if t == null:
+		return g
+	var i = int(fx) - tx * 16
+	var j = int(fz) - tz * 16
+	var k = j * 17 + i
+	var a = t[k]
+	var b = t[k + 1]
+	var c = t[k + 17]
+	var d = t[k + 18]
+	if a < -999.0 and b < -999.0 and c < -999.0 and d < -999.0:
+		return g
+	var u = fx - int(fx)
+	var v = fz - int(fz)
+	return max(g, lerp(lerp(a if a > -999.0 else g, b if b > -999.0 else g, u),
+		lerp(c if c > -999.0 else g, d if d > -999.0 else g, u), v))
 
 func passable(x: float, z: float) -> bool:
 	if abs(x) > HALF - 14 or abs(z) > HALF - 14:
@@ -275,6 +301,8 @@ func add_to(dict: Dictionary, name: String, value: int):
 	dict[name].append(value)
 
 func add_instances(c, name: String, list: PoolRealArray):
+	if name == "card_grass":
+		return        # траву прибрано: не будуємо й не малюємо
 	var cat = category(name)
 	var n = list.size() / 5
 	if not A.model(name).col.empty():

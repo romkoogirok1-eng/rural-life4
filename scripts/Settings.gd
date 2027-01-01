@@ -250,6 +250,7 @@ func tab_camera():
 	slider("Мінімальна відстань", "min_dist", 5, 20, 1, "%d м")
 	slider("Максимальна відстань", "max_dist", 30, 180, 5, "%d м")
 	slider("Кут огляду (FOV)", "fov", 35, 70, 1, "%d°")
+	toggle("Камера слідує за трактором", "follow_cam")
 	toggle("Інверсія по горизонталі", "invert")
 	toggle("Інверсія по вертикалі", "invert_y")
 	UI.button(body, "Скинути всі налаштування", self, "reset_settings")

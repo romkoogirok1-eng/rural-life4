@@ -9,6 +9,7 @@ var nodes
 var edges = []
 var links = []         # для кожного вузла: [ребро, чи з початку]
 var locks = {}
+var dead = {}          # ребра, що ведуть лише в тупик: машини туди не їдуть
 var ring_node = -1
 var ring_r = 17.0
 var ring_c = Vector2.ZERO
@@ -35,9 +36,31 @@ func _ready():
 		edges.append({"a": int(e.a), "b": int(e.b), "type": e.type, "p": e.p, "len": length[-1]})
 		links[int(e.a)].append([i, true])
 		links[int(e.b)].append([i, false])
+	find_dead_ends()
 	engine_stream = load("res://assets/audio/car_loop.wav").duplicate()
 	engine_stream.loop_mode = AudioStreamSample.LOOP_FORWARD
 	engine_stream.loop_end = int(engine_stream.get_length() * engine_stream.mix_rate) - 1
+
+# поступово відрізаємо гілки, що закінчуються тупиком
+func find_dead_ends():
+	var degree = []
+	var open = []
+	for i in links.size():
+		degree.append(links[i].size())
+		if links[i].size() == 1 and i != ring_node:
+			open.append(i)
+	while not open.empty():
+		var n = open.pop_back()
+		for l in links[n]:
+			if dead.has(l[0]):
+				continue
+			dead[l[0]] = true
+			var other = edges[l[0]].b if edges[l[0]].a == n else edges[l[0]].a
+			degree[other] -= 1
+			if degree[other] == 1 and other != ring_node:
+				open.append(other)
+	if dead.size() == edges.size():
+		dead.clear()    # мережа без жодного кола: лишаємо стару поведінку
 
 func lane(ei: int, forward: bool) -> PoolVector3Array:
 	var e = edges[ei]
@@ -118,7 +141,7 @@ func ring_curve(p0: Vector3, d0: Vector3, p2: Vector3, d2: Vector3) -> Array:
 func choose(node: int, from_edge: int) -> Array:
 	var opts = []
 	for l in links[node]:
-		if l[0] != from_edge:
+		if l[0] != from_edge and not dead.has(l[0]):
 			opts.append(l)
 	if opts.empty():
 		return links[node][0]
@@ -174,6 +197,8 @@ func speed_of(ei, truck) -> float:
 func spawn(focus: Vector3, near: float) -> bool:
 	for attempt in 12:
 		var ei = rng.randi() % edges.size()
+		if dead.has(ei):
+			continue
 		var fwd = rng.randf() < 0.5
 		var path = Array(trimmed(ei, fwd))
 		var i = rng.randi() % path.size()
@@ -209,7 +234,7 @@ func spawn(focus: Vector3, near: float) -> bool:
 		node.add_child(snd)
 		snd.play(rng.randf() * 1.0)
 		var c = {"body": body, "node": node, "path": path, "i": i, "t": 0.0, "v": 0.0, "edge": ei, "fwd": fwd, "truck": truck, "wheels": wheels, "snd": snd,
-			"base": snd.pitch_scale, "limits": [[0, speed_of(ei, truck)]], "turns": [], "mood": rng.randf_range(0.82, 1.12), "len": 3.6 if truck else 2.4, "stuck": 0.0, "spin": 0.0, "inside": false, "waiting": false}
+			"base": snd.pitch_scale, "limits": [[0, speed_of(ei, truck)]], "turns": [], "mood": rng.randf_range(0.82, 1.12), "len": 3.6 if truck else 2.4, "stuck": 0.0, "spin": 0.0, "steer": 0.0, "inside": false, "waiting": false}
 		c.v = speed_of(ei, truck) * c.mood
 		cars.append(c)
 		place(c)
@@ -307,7 +332,12 @@ func update(delta: float, focus: Vector3):
 	if cars.size() < count and spawn_wait <= 0.0:
 		if not spawn(focus, 110.0):
 			spawn_wait = 0.5
-	for c in cars:
+	for c in cars.duplicate():
+		# довгий затор: прибираємо машину (поблизу гравця чекаємо довше), а не пхаємо крізь інших
+		var far = Vector2(c.node.translation.x - focus.x, c.node.translation.z - focus.z).length() > 60.0
+		if c.stuck > (20.0 if far else 45.0):
+			remove(c)
+			continue
 		while c.path.size() - c.i < 14:
 			extend(c)
 		var fwd = c.path[c.i + 1] - c.path[c.i]
@@ -341,11 +371,14 @@ func update(delta: float, focus: Vector3):
 		var gap = clear_ahead(c, fwd)
 		if gap < 4.0 + c.v * 1.1:
 			target = min(target, max(0.0, gap - 2.5) * 0.9)
-		if c.stuck > 14.0 and not held_by_player:
-			target = max(target, 3.0)
 		c.stuck = c.stuck + delta if c.v < 0.4 else max(0.0, c.stuck - delta * 2.0)
 		c.v = move_toward(c.v, target, (9.0 if target < c.v else 3.0) * delta)
 		var move = c.v * delta
+		# жорстка межа: ніколи не в'їжджаємо в машину чи техніку попереду
+		var room = max(0.0, gap - 0.5)
+		if move > room:
+			move = room
+			c.v = 0.0
 		if move > 0.0 and would_hit(c, fwd, move):
 			c.v = 0.0
 			move = 0.0
@@ -369,6 +402,14 @@ func update(delta: float, focus: Vector3):
 				l[0] -= 40
 		place(c)
 		c.spin = wrapf(c.spin - c.v * delta / 0.4, -PI, PI)
+		# передні колеса плавно повертаються за кривиною шляху
+		var a = c.path[min(c.i + 3, c.path.size() - 2)]
+		var b = c.path[min(c.i + 4, c.path.size() - 1)]
+		var turn_to = 0.0
+		if Vector2(b.x - a.x, b.z - a.z).length() > 0.05 and c.v > 0.1:
+			turn_to = clamp(wrapf(atan2(a.x - b.x, a.z - b.z) - c.node.rotation.y, -PI, PI), -0.5, 0.5)
+		c.steer = lerp(c.steer, turn_to, min(1.0, 5.0 * delta))
 		for w in c.wheels:
-			w.transform.basis = Basis(Vector3.RIGHT, c.spin)
+			var st = c.steer if w.name.begins_with("wheel_f") else 0.0
+			w.transform.basis = Basis(Vector3.UP, st) * Basis(Vector3.RIGHT, c.spin)
 		c.snd.pitch_scale = c.base * (0.8 + c.v / 25.0)

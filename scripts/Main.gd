@@ -623,7 +623,13 @@ func _unhandled_input(e):
 
 func axis() -> Vector2:
 	var k = Vector2(Input.get_action_strength("move_right") - Input.get_action_strength("move_left"), Input.get_action_strength("move_down") - Input.get_action_strength("move_up"))
-	return (k + hud.stick).limit_length(1)
+	return (k + stick_input(hud.stick)).limit_length(1)
+
+# мертва зона джойстика: невеликий зсув пальця під час повороту не повинен давати газ чи гальмо
+func stick_input(s: Vector2) -> Vector2:
+	var dead_y = 0.35 if driving else 0.12
+	return Vector2(sign(s.x) * clamp((abs(s.x) - 0.12) / 0.88, 0.0, 1.0),
+		sign(s.y) * clamp((abs(s.y) - dead_y) / (1.0 - dead_y), 0.0, 1.0))
 
 # ---------- цикл ----------
 func _physics_process(delta):
@@ -656,6 +662,8 @@ func _process(delta):
 	var target = driving if driving else player
 	var view = target.translation + cam.pan
 	world.keep_near = target.translation
+	# детальні дерева лише там, де їх реально видно з поточної висоти камери
+	world.tree_dist = min(60.0 + cfg.v.view_dist * 0.25, stepify(cam.cur.z * 1.3 + 45.0, 10.0))
 	world.update_streaming(view, delta)
 	traffic.visible = true
 	if sky_screen != "pause" and sky_screen != "settings":

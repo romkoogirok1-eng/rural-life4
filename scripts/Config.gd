@@ -5,7 +5,7 @@ const DEF = {
 	"quality": 2, "shadows": 2, "shadow_dist": 110.0, "msaa": 0, "view_dist": 260.0, "veg": 1.0, "fps": 60, "vsync": true, "fullscreen": false, "brightness": 1.0, "show_fps": false,
 	"rot_sens": 1.0, "pan_speed": 1.0, "zoom_speed": 1.0, "min_dist": 8.0, "max_dist": 90.0, "invert": false, "invert_y": false, "fov": 45.0, "smooth": 10.0,
 	"vol_master": 0.8, "vol_engine": 0.8, "vol_ambient": 0.6, "vol_effects": 0.7,
-	"traffic": 14, "hints": true, "hint_time": 14.0, "minimap": true, "touch_ui": 0, "steer_sens": 1.0, "autosave": true,
+	"traffic": 14, "hints": true, "hint_time": 14.0, "minimap": true, "touch_ui": 0, "steer_sens": 1.0, "follow_cam": true, "autosave": true,
 }
 const KEYS = [
 	["move_up", "Вперед / газ", KEY_W, KEY_UP], ["move_down", "Назад / гальмо", KEY_S, KEY_DOWN],
