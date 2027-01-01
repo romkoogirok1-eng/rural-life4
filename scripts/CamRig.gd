@@ -6,19 +6,19 @@ var target : Spatial
 var exclude = []
 var enabled = true
 var yaw = 32.0
-var pitch = 50.0
+var pitch = 40.0
 var follow_pause = 0.0   # після ручного повороту камера не перехоплює керування
 var look = Vector3.ZERO  # зсув погляду вперед за напрямком руху
 var dist = 22.0
 var pan = Vector3.ZERO
 var last = Vector3.ZERO
 var focus = Vector3.ZERO
-var cur = Vector3(32, 50, 22) # згладжені yaw, pitch, dist
+var cur = Vector3(32, 40, 22) # згладжені yaw, pitch, dist
 var fingers = {}
 
 func home():
 	yaw = 32.0
-	pitch = 50.0
+	pitch = 40.0
 	follow_pause = 0.0
 	dist = 22.0
 	pan = Vector3.ZERO
@@ -44,7 +44,7 @@ func rotate_view(d):
 	var s = cfg.v.rot_sens * (-1.0 if cfg.v.invert else 1.0)
 	follow_pause = 4.0
 	yaw = wrapf(yaw - d.x * 0.3 * s, -180, 180)
-	pitch = clamp(pitch + d.y * 0.2 * cfg.v.rot_sens * (-1.0 if cfg.v.invert_y else 1.0), 45, 55)
+	pitch = clamp(pitch + d.y * 0.2 * cfg.v.rot_sens * (-1.0 if cfg.v.invert_y else 1.0), 34, 48)
 
 func zoom(f):
 	dist = clamp(dist * f, cfg.v.min_dist, cfg.v.max_dist)
@@ -130,7 +130,7 @@ func _process(delta):
 	var space = get_world().direct_space_state
 	var pos
 	var hit = {}
-	for up in [0, 12, 24]:
+	for up in [0, 8]:
 		pos = focus + offset(cur.x, min(cur.y + up, 80), cur.z)
 		hit = space.intersect_ray(focus, pos, exclude, 1)  # авто не смикають камеру
 		if hit.empty() or cur.z > 45.0:

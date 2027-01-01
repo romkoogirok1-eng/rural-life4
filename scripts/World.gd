@@ -149,6 +149,7 @@ func _exit_tree():
 		for cell in c.cells:
 			cell.job.clear()
 		c.small.job.clear()
+		c.big_cell.job.clear()
 	jobs.clear()
 
 func update_streaming(p: Vector3, delta: float):
@@ -176,6 +177,7 @@ func update_streaming(p: Vector3, delta: float):
 			for cell in c.cells:
 				cell.job.clear()
 			c.small.job.clear()
+			c.big_cell.job.clear()
 			c.node.queue_free()
 			low[k].visible = true
 			chunks.erase(k)
@@ -222,7 +224,7 @@ func load_now(p: Vector3, radius: float):
 	# одразу будуємо лише ближнє, решта довантажиться за кілька кадрів
 	while not jobs.empty():
 		var j = next_job()
-		if j == null or j.pri > 80.0:
+		if j == null or j.pri > 40.0:
 			break
 		step_job(j)
 	for c in chunks.values():
@@ -234,7 +236,7 @@ func start_chunk(cx, cz):
 	node.visible = false
 	add_child(node)
 	var c = {"node": node, "cx": cx, "cz": cz, "dist": chunk_dist(cx, cz, focus), "data": data,
-		"cells": [], "small": {}, "big": null, "dirty": true, "dead": false, "ready": false}
+		"cells": [], "small": {}, "big": null, "big_items": {}, "big_cell": {}, "dirty": true, "dead": false, "ready": false}
 	var w = CH / CELLS
 	for i in CELLS * CELLS:
 		var x0 = -HALF + cx * CH + (i % CELLS) * w
@@ -244,6 +246,7 @@ func start_chunk(cx, cz):
 	node.add_child(c.big)
 	# "small" тримаємо як один сектор на всю ділянку
 	c.small = {"x": -HALF + cx * CH, "z": -HALF + cz * CH, "small": {}, "node": {}, "job": {}}
+	c.big_cell = {"x": c.small.x, "z": c.small.z, "big": c.big_items, "node": {}, "job": {}}
 	chunks[key(cx, cz)] = c
 	queue.append(["terrain", c, data.terrain])
 	for m in data.mesh:
@@ -318,10 +321,9 @@ func add_instances(c, name: String, list: PoolRealArray):
 		return
 	match cat:
 		"big":
-			# будівлі: копій мало, спільний меш економить пам'ять
-			for p in A.model(name).parts:
-				if p.mesh.get_surface_count() > 0:
-					make_multi(c.big, p.mesh, list)
+			# будівлі об'єднуємо за матеріалом: у GLES2 кожна окрема копія — окремі команди малювання
+			for i in n:
+				add_to(c.big_items, name, i)
 		"small":
 			for i in n:
 				add_to(c.small.small, name, i)
@@ -380,7 +382,7 @@ func flush(job, mat: String):
 	var b = job.batches[mat]
 	var mi = MeshInstance.new()
 	mi.mesh = b.mesh(A.batch_material(mat))
-	if job.group == "veg" or job.group == "tree_lod":
+	if job.group in ["veg", "tree_lod", "small"]:
 		mi.cast_shadow = GeometryInstance.SHADOW_CASTING_SETTING_OFF
 	job.node.add_child(mi)
 	job.batches.erase(mat)
@@ -399,7 +401,7 @@ func step_job(job):
 		var surfaces = A.raw(name + "_lod" if job.group == "tree_lod" else name)
 		var origin = job.node.translation
 		var done = 0
-		while job.ii < ids.size() and done < 32:
+		while job.ii < ids.size() and done < (2 if job.group == "big" else 32):
 			var i = ids[job.ii]
 			job.ii += 1
 			done += 1
@@ -440,6 +442,9 @@ func apply_lod(c):
 	var d = c.dist
 	var w = CH / CELLS
 
+	request(c, c.big_cell, "big", d - 500.0)
+	if c.big_cell.node.has("big"):
+		c.big_cell.node.big.visible = true
 	var s = c.small
 	var show_small = d < tree_dist + 60.0
 	if d < tree_dist + 85.0:

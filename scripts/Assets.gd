@@ -32,8 +32,8 @@ static func material(name) -> Material:
 		m.set_shader_param("waves", tex("water_n"))
 	elif name.begins_with("gnd_"):
 		# [текстура, колії, трава посередині, рваність, масштаб]
-		var d = {"gnd_asphalt": ["asphalt", 0.07, 0.0, 0.07, 0.25], "gnd_gravel": ["gravel", 0.2, 0.3, 0.3, 0.2],
-			"gnd_dirt": ["dirt", 0.34, 0.9, 0.42, 0.22], "gnd_shoulder": ["gravel", 0.0, 0.0, 0.5, 0.33],
+		var d = {"gnd_asphalt": ["asphalt", 0.05, 0.0, 0.015, 0.25], "gnd_gravel": ["gravel", 0.15, 0.15, 0.08, 0.2],
+			"gnd_dirt": ["dirt", 0.25, 0.6, 0.14, 0.22], "gnd_shoulder": ["gravel", 0.0, 0.0, 0.12, 0.33],
 			"gnd_path": ["dirt", 0.0, 0.0, 0.35, 0.4], "gnd_soil": ["soil", 0.0, 0.0, 0.25, 0.2],
 			"gnd_stubble": ["stubble", 0.0, 0.0, 0.25, 0.2], "gnd_crop": ["grass", 0.0, 0.0, 0.3, 0.3]}[name]
 		m = ShaderMaterial.new()
@@ -52,9 +52,6 @@ static func material(name) -> Material:
 		var textured = ["plaster", "brick", "planks", "logs", "tiles", "metal", "thatch", "stone", "bark", "birch"]
 		if name in textured:
 			m.albedo_texture = tex(name)
-			m.normal_enabled = true
-			m.normal_texture = tex(name + "_n")
-			m.normal_scale = 0.9
 			if name == "metal":
 				m.metallic = 0.3
 				m.roughness = 0.45
@@ -101,6 +98,32 @@ static func read_bin(path):
 	f.close()
 	return v
 
+static func merge_surfaces(list: Array) -> Array:
+	var by = {}
+	var out = []
+	for s in list:
+		if s.v.size() == 0:
+			continue
+		if s.has("i") or s.has("u2"):
+			out.append(s)
+			continue
+		if not by.has(s.m):
+			by[s.m] = {"m": s.m, "v": PoolVector3Array(), "n": PoolVector3Array(), "c": PoolColorArray(), "u": PoolVector2Array()}
+		var d = by[s.m]
+		var v = d.v
+		v.append_array(s.v)
+		d.v = v
+		var n = d.n
+		n.append_array(s.n)
+		d.n = n
+		var c = d.c
+		c.append_array(s.c)
+		d.c = c
+		var u = d.u
+		u.append_array(s.u)
+		d.u = u
+	return out + by.values()
+
 static func model(name) -> Dictionary:
 	var c = cache().model
 	if c.has(name):
@@ -109,7 +132,8 @@ static func model(name) -> Dictionary:
 	var parts = []
 	for p in d.parts:
 		var mesh = ArrayMesh.new()
-		for s in p.surf:
+		# поверхні з одним матеріалом об'єднуємо: менше команд малювання
+		for s in merge_surfaces(p.surf):
 			arrays_mesh(mesh, s, s.m)
 		parts.append({"name": p.name, "pos": Vector3(p.pos[0], p.pos[1], p.pos[2]), "mesh": mesh})
 	var lo = Vector3(d.lo[0], d.lo[1], d.lo[2])
@@ -152,9 +176,9 @@ static func raw(name) -> Array:
 		for s in p.surf:
 			if s.v.size() == 0:
 				continue
-			var r = {"m": s.m, "v": s.v, "n": s.n, "c": s.c, "u": s.u, "tq": {}}
-			if s.has("t"):
-				r["t"] = s.t
+			var pos = Vector3(p.pos[0], p.pos[1], p.pos[2])
+			var verts = s.v if pos == Vector3.ZERO else Transform(Basis(), pos).xform(s.v)
+			var r = {"m": s.m, "v": verts, "n": s.n, "c": s.c, "u": s.u, "tq": {}}
 			if s.m.begins_with("leaf_") or s.m.begins_with("card_"):
 				var h = PoolVector2Array()
 				h.resize(s.v.size())

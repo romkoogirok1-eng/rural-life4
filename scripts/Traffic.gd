@@ -253,6 +253,12 @@ func place(c):
 	var b = c.path[min(c.i + 1, c.path.size() - 1)]
 	var p = a.linear_interpolate(b, c.t)
 	var d = b - a
+	# колеса стоять точно на видимому полотні, а не на прямій між точками маршруту
+	var flat = Vector3(d.x, 0, d.z).normalized() * 1.3
+	var front = world.height(p.x + flat.x, p.z + flat.z)
+	var back = world.height(p.x - flat.x, p.z - flat.z)
+	p.y = max(world.height(p.x, p.z), (front + back) * 0.5)
+	d.y = (front - back) / 2.6 * Vector2(d.x, d.z).length()
 	c.node.translation = p
 	if Vector2(d.x, d.z).length() > 0.05:
 		var yaw = atan2(-d.x, -d.z)
@@ -400,6 +406,7 @@ func update(delta: float, focus: Vector3):
 				t.to -= 40
 			for l in c.limits:
 				l[0] -= 40
+		c.node.visible = Vector2(c.node.translation.x - focus.x, c.node.translation.z - focus.z).length() < 150.0
 		place(c)
 		c.spin = wrapf(c.spin - c.v * delta / 0.4, -PI, PI)
 		# передні колеса плавно повертаються за кривиною шляху

@@ -53,6 +53,7 @@ func _ready():
 	cam.target = player
 	add_child(cam)
 	cam.current = true
+	cam.near = 1.0        # точніший буфер глибини: дорога й розмітка не мерехтять і не пробиваються
 	add_child(listener)
 	listener.make_current()
 	audio.cfg = cfg
